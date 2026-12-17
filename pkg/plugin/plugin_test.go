@@ -702,7 +702,8 @@ func TestCheckHealth_GCELookupError(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, backend.HealthStatusError, res.Status)
-	require.Equal(t, "failed to get GCE default project: could not find default credentials", res.Message)
+	require.Equal(t, "failed to get GCE default project; check the configured credentials or set Default project in the data source settings", res.Message)
+	require.NotContains(t, res.Message, "could not find default credentials")
 }
 
 func TestCheckHealth_ExplicitDefaultProjectSkipsGCELookup(t *testing.T) {
@@ -784,16 +785,111 @@ func TestCheckHealth_ProjectWithoutRecentTracesIsHealthy(t *testing.T) {
 	require.Equal(t, "Successfully connected to GCP project quiet-project, but no traces found in the last 30 days", res.Message)
 }
 
+func TestCheckHealth_InvalidJSON(t *testing.T) {
+	ds := CloudTraceDatasource{}
+
+	res, err := ds.CheckHealth(context.Background(), newHealthRequest(`{not-json`))
+
+	require.NoError(t, err)
+	require.Equal(t, backend.HealthStatusError, res.Status)
+	require.Equal(t, "failed to parse configuration", res.Message)
+}
+
+func TestCheckHealth_OAuthClientError(t *testing.T) {
+	ds := CloudTraceDatasource{oauthPassThrough: true}
+	req := newHealthRequest(`{"authenticationType":"oauthPassthrough","oauthPassThru":true,"defaultProject":"p"}`)
+
+	res, err := ds.CheckHealth(context.Background(), req)
+
+	require.NoError(t, err)
+	require.Equal(t, backend.HealthStatusError, res.Status)
+	require.Equal(t, healthAuthErrorMessage, res.Message)
+	require.NotContains(t, res.Message, "Authorization")
+}
+
 func TestCheckHealth_TestConnectionError(t *testing.T) {
 	client := mocks.NewAPI(t)
-	client.On("TestConnection", mock.Anything, "p").Return(errors.New("list traces: permission denied"))
+	client.On("TestConnection", mock.Anything, "p").Return(errors.New(`oauth2: cannot fetch token: 400 Bad Request Response: {"error":"invalid_grant","secret":"token-body"}`))
 	ds := CloudTraceDatasource{client: client}
 
 	res, err := ds.CheckHealth(context.Background(), newHealthRequest(`{"authenticationType":"accessToken","defaultProject":"p"}`))
 
 	require.NoError(t, err)
 	require.Equal(t, backend.HealthStatusError, res.Status)
-	require.Equal(t, "failed to run test query: list traces: permission denied", res.Message)
+	require.Equal(t, healthTestErrorMessage, res.Message)
+	require.NotContains(t, res.Message, "invalid_grant")
+	require.NotContains(t, res.Message, "token-body")
+}
+
+func TestCheckHealth_TestConnectionGRPCError(t *testing.T) {
+	st, err := status.New(codes.PermissionDenied, "caller lacks cloudtrace.traces.list").WithDetails(&errdetails.DebugInfo{
+		Detail:       "internal detail",
+		StackEntries: []string{"internal frame"},
+	})
+	require.NoError(t, err)
+	apiErr, ok := apierror.FromError(st.Err())
+	require.True(t, ok)
+
+	client := mocks.NewAPI(t)
+	client.On("TestConnection", mock.Anything, "p").Return(fmt.Errorf("list traces raw-prefix: %w", apiErr))
+	ds := CloudTraceDatasource{client: client}
+
+	res, err := ds.CheckHealth(context.Background(), newHealthRequest(`{"authenticationType":"accessToken","defaultProject":"p"}`))
+
+	require.NoError(t, err)
+	require.Equal(t, backend.HealthStatusError, res.Status)
+	require.Equal(t, "failed to run test query: rpc error: code = PermissionDenied desc = caller lacks cloudtrace.traces.list", res.Message)
+	require.NotContains(t, res.Message, "DebugInfo")
+	require.NotContains(t, res.Message, "raw-prefix")
+}
+
+func TestCheckHealth_TestConnectionGRPCAuthAndTransportErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		want      string
+		forbidden string
+	}{
+		{
+			name:      "per-RPC creds wraps oauth2 body",
+			err:       fmt.Errorf("list traces: %w", status.Error(codes.Unauthenticated, `transport: per-RPC creds failed due to error: oauth2: "invalid_grant" "raw-oauth-body"`)),
+			want:      healthAuthErrorMessage,
+			forbidden: "raw-oauth-body",
+		},
+		{
+			name:      "per-RPC creds internal status",
+			err:       status.Error(codes.Internal, `transport: per-RPC creds failed due to error: sensitive-creds-detail`),
+			want:      healthAuthErrorMessage,
+			forbidden: "sensitive-creds-detail",
+		},
+		{
+			name:      "gRPC transport dialing error",
+			err:       status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.1:443: i/o timeout"`),
+			want:      healthTestErrorMessage,
+			forbidden: "10.0.0.1",
+		},
+		{
+			name:      "gRPC HTML response",
+			err:       status.Error(codes.Unavailable, `unexpected HTTP status code received from server: 502 (Bad Gateway); transport: received unexpected content-type "text/html"`),
+			want:      htmlErrorMessage,
+			forbidden: "502",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := mocks.NewAPI(t)
+			client.On("TestConnection", mock.Anything, "p").Return(tt.err)
+			ds := CloudTraceDatasource{client: client}
+
+			res, err := ds.CheckHealth(context.Background(), newHealthRequest(`{"authenticationType":"accessToken","defaultProject":"p"}`))
+
+			require.NoError(t, err)
+			require.Equal(t, backend.HealthStatusError, res.Status)
+			require.Equal(t, tt.want, res.Message)
+			require.NotContains(t, res.Message, tt.forbidden)
+		})
+	}
 }
 
 func TestResolveAuthType(t *testing.T) {

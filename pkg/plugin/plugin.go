@@ -599,14 +599,16 @@ func (d *CloudTraceDatasource) CheckHealth(ctx context.Context, req *backend.Che
 
 	var conf config
 	if err := json.Unmarshal(settings.JSONData, &conf); err != nil {
-		return healthError(fmt.Sprintf("failed to parse configuration: %s", sanitizeErrorMessage(err))), nil
+		log.DefaultLogger.Error("failed to parse configuration", "error", err)
+		return healthError("failed to parse configuration"), nil
 	}
 	resolveAuthType(&conf, settings.DecryptedSecureJSONData)
 
 	if conf.DefaultProject == "" && conf.AuthType == gceAuthentication {
 		proj, err := gceDefaultProject(ctx, "")
 		if err != nil {
-			return healthError(fmt.Sprintf("failed to get GCE default project: %s", sanitizeErrorMessage(err))), nil
+			log.DefaultLogger.Error("failed to get GCE default project", "error", err)
+			return healthError("failed to get GCE default project; check the configured credentials or set Default project in the data source settings"), nil
 		}
 		conf.DefaultProject = proj
 	}
@@ -621,7 +623,8 @@ func (d *CloudTraceDatasource) CheckHealth(ctx context.Context, req *backend.Che
 	if d.oauthPassThrough {
 		oauthClient, err := d.CreateOauthClient(ctx, req.Headers)
 		if err != nil {
-			return healthError(sanitizeErrorMessage(err)), nil
+			log.DefaultLogger.Error("failed to create OAuth client", "error", err)
+			return healthError(healthAuthErrorMessage), nil
 		}
 		client = oauthClient
 		defer client.Close()
@@ -635,7 +638,8 @@ func (d *CloudTraceDatasource) CheckHealth(ctx context.Context, req *backend.Che
 				Message: fmt.Sprintf("Successfully connected to GCP project %s, but %s", conf.DefaultProject, cloudtrace.ErrNoTraces),
 			}, nil
 		}
-		return healthError(fmt.Sprintf("failed to run test query: %s", sanitizeErrorMessage(err))), nil
+		log.DefaultLogger.Error("failed to run test query", "error", err)
+		return healthError(sanitizeHealthError(err)), nil
 	}
 
 	return &backend.CheckHealthResult{
@@ -674,6 +678,41 @@ type grpcStatusError interface {
 	GRPCStatus() *status.Status
 }
 
+const (
+	htmlErrorMessage = "The server returned an HTML error page instead of a valid API response. " +
+		"If you have configured a Universe Domain, please verify it is correct."
+	healthAuthErrorMessage = "failed to authenticate with the configured credentials"
+	healthTestErrorMessage = "failed to run test query; check the configured credentials and Grafana server logs for details"
+)
+
+// sanitizeHealthError formats an error for CheckHealth without returning raw
+// error text (such as OAuth token endpoint response bodies or internal transport
+// details). Genuine gRPC status errors are reduced to their status code and
+// message (dropping outer wrapper text and DebugInfo); per-RPC credential
+// failures, HTML responses, transport errors, and all non-gRPC errors map to
+// fixed messages.
+func sanitizeHealthError(err error) string {
+	var se grpcStatusError
+	if !errors.As(err, &se) {
+		return healthTestErrorMessage
+	}
+	st := se.GRPCStatus()
+	if st == nil {
+		return healthTestErrorMessage
+	}
+	desc := st.Message()
+	if htmlLikePattern.MatchString(desc) {
+		return htmlErrorMessage
+	}
+	if strings.Contains(desc, "per-RPC creds") || strings.Contains(desc, "oauth2:") || strings.Contains(desc, "cannot fetch token") {
+		return healthAuthErrorMessage
+	}
+	if strings.HasPrefix(desc, "transport:") || strings.Contains(desc, `desc = "transport:`) {
+		return healthTestErrorMessage
+	}
+	return fmt.Sprintf("failed to run test query: rpc error: code = %s desc = %s", st.Code(), desc)
+}
+
 // sanitizeErrorMessage cleans up raw error messages before they are shown in
 // Grafana:
 //   - For gRPC errors it keeps only the status code and message. The Cloud
@@ -694,8 +733,7 @@ func sanitizeErrorMessage(err error) string {
 	if !htmlLikePattern.MatchString(msg) {
 		return msg
 	}
-	return "The server returned an HTML error page instead of a valid API response. " +
-		"If you have configured a Universe Domain, please verify it is correct."
+	return htmlErrorMessage
 }
 
 func (d *CloudTraceDatasource) CreateOauthClient(ctx context.Context, headers map[string]string) (*cloudtrace.Client, error) {

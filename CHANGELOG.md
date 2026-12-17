@@ -3,6 +3,9 @@
 * **Security:**
   * Restrict datasource `tokenUri` and `universeDomain` endpoints to `https://oauth2.googleapis.com/token` and `googleapis.com` by default, and pin `token_uri` when building service account credentials, preventing users with datasource write access from redirecting authentication requests or credentials to untrusted hosts.
   * Support custom universe domains (e.g. sovereign cloud environments) exclusively via the server-side `GOOGLE_CLOUD_UNIVERSE_DOMAIN` environment variable rather than arbitrary `jsonData` values.
+  * Stop returning raw non-gRPC, transport, or credential-fetch error text (such as OAuth token endpoint response bodies) in health check responses; log full details server-side and return fixed messages instead.
+* **Docs:**
+  * Remove the obsolete `Download` section from `README.md` (install the plugin from the Grafana catalog).
 * **Dependencies:**
   * Update frontend transitive dev dependencies (`cross-spawn` to `7.1.2`, `websocket-driver` to `0.8.3`, `ws` to `8.23.3`) to resolve `osv-scanner` critical/high advisories flagged by Grafana plugin validation.
 * **Upgrade Notes:**
