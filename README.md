@@ -65,7 +65,22 @@ by this plugin needs cloud trace user and project list permissions.
 
 ### Universe Domain
 
-If you are using a non-default universe (e.g., a sovereign cloud), you can configure the **Universe Domain** field in the data source settings. Leave it empty to use the default (`googleapis.com`).
+By default, the plugin restricts all API and OAuth2 token requests to `googleapis.com` (`https://oauth2.googleapis.com/token`). To prevent datasource configuration editors from redirecting credentials to untrusted hosts, non-default `universeDomain` values in datasource `jsonData` are rejected unless explicitly enabled on the Grafana server.
+
+If you are running in a Google Cloud environment with a custom universe domain (e.g., a sovereign or isolated cloud such as `s3nsapis.fr`), set the standard `GOOGLE_CLOUD_UNIVERSE_DOMAIN` environment variable on the Grafana server process:
+
+```sh
+GOOGLE_CLOUD_UNIVERSE_DOMAIN=s3nsapis.fr
+```
+
+On **Grafana 12.4 and later**, Grafana no longer forwards arbitrary host environment variables to backend plugins by default. Add this plugin's ID under `[plugins]` in `grafana.ini` so the plugin receives `GOOGLE_CLOUD_UNIVERSE_DOMAIN`:
+
+```ini
+[plugins]
+forward_host_env_vars = googlecloud-trace-datasource
+```
+
+Once `GOOGLE_CLOUD_UNIVERSE_DOMAIN` is configured on the server, you can leave **Universe Domain** empty in the data source settings (the plugin automatically uses the server environment value) or set it to the same domain. Any mismatched `universeDomain` or `tokenUri` value is rejected.
 
 ### Grafana Configuration
 1. With Grafana restarted, navigate to `Configuration -> Data sources` (or the route `/datasources`)
@@ -73,7 +88,7 @@ If you are using a non-default universe (e.g., a sovereign cloud), you can confi
 3. Select "Google Cloud Trace"
 4. Select the authentication type from the dropdown (JWT, GCE, Access Token, or OAuth Passthrough)
 5. Provide the required credentials for your chosen authentication method
-6. Optionally, configure the **Universe Domain** if you are using a non-default GCP environment
+6. Optionally, if you are using a non-default GCP universe domain, configure `GOOGLE_CLOUD_UNIVERSE_DOMAIN` on the Grafana server (see [Universe Domain](#universe-domain) above)
 7. Optionally, configure the **Project List Filter** to restrict which projects appear in the project dropdown (see [Project List Filter](#project-list-filter) below)
 8. Click "Save & test" to test that traces can be queried from Cloud Trace.
 

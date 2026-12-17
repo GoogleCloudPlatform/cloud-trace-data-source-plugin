@@ -69,25 +69,54 @@ type config struct {
 	UniverseDomain              string `json:"universeDomain"`
 }
 
-// toServiceAccountJSON creates the serviceAccountJSON bytes from the config fields
+// toServiceAccountJSON creates the serviceAccountJSON bytes from the config
+// fields. token_uri is pinned to the server-trusted OAuth2 endpoint so a user
+// with datasources:write cannot redirect SA-signed JWT assertions to an
+// arbitrary host.
 func (c config) toServiceAccountJSON(privateKey string) ([]byte, error) {
+	resolvedUD, tokenURI, err := c.validateEndpoints()
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(serviceAccountJSON{
-		Type:        "service_account",
-		ProjectID:   c.DefaultProject,
-		PrivateKey:  privateKey,
-		ClientEmail: c.ClientEmail,
-		TokenURI:    c.TokenURI,
+		Type:           "service_account",
+		ProjectID:      c.DefaultProject,
+		PrivateKey:     privateKey,
+		ClientEmail:    c.ClientEmail,
+		TokenURI:       tokenURI,
+		UniverseDomain: resolvedUD,
 	})
+}
+
+// validateEndpoints rejects jsonData endpoint values that could cause Google
+// client libraries to send credentials to an untrusted host. jsonData is
+// writable by any Grafana user with datasources:write, so tokenUri and
+// universeDomain must match the server-trusted universe domain (googleapis.com
+// by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN when set on the Grafana server).
+func (c config) validateEndpoints() (resolvedUD string, tokenURI string, err error) {
+	resolvedUD, err = cloudtrace.ResolveUniverseDomain(c.UniverseDomain)
+	if err != nil {
+		return "", "", err
+	}
+	tokenURI, err = cloudtrace.AllowedTokenURI()
+	if err != nil {
+		return "", "", err
+	}
+	if c.TokenURI != "" && c.TokenURI != tokenURI {
+		return "", "", fmt.Errorf("tokenUri is restricted to %q", tokenURI)
+	}
+	return resolvedUD, tokenURI, nil
 }
 
 // serviceAccountJSON is the expected structure of a GCP Service Account credentials file
 // We mainly want to be able to pull out ProjectID to use as a default
 type serviceAccountJSON struct {
-	Type        string `json:"type"`
-	ProjectID   string `json:"project_id"`
-	PrivateKey  string `json:"private_key"`
-	ClientEmail string `json:"client_email"`
-	TokenURI    string `json:"token_uri"`
+	Type           string `json:"type"`
+	ProjectID      string `json:"project_id"`
+	PrivateKey     string `json:"private_key"`
+	ClientEmail    string `json:"client_email"`
+	TokenURI       string `json:"token_uri"`
+	UniverseDomain string `json:"universe_domain,omitempty"`
 }
 
 // resolveAuthType sets conf.AuthType (and conf.OAuthPassThru) to the
@@ -118,6 +147,12 @@ func NewCloudTraceDatasource(ctx context.Context, settings backend.DataSourceIns
 	}
 
 	resolveAuthType(&conf, settings.DecryptedSecureJSONData)
+
+	resolvedUD, _, err := conf.validateEndpoints()
+	if err != nil {
+		return nil, err
+	}
+	conf.UniverseDomain = resolvedUD
 
 	// For OAuth passthrough, we don't create a persistent client.
 	// Instead, a per-request client is created using the forwarded token.
@@ -664,7 +699,11 @@ func sanitizeErrorMessage(err error) string {
 }
 
 func (d *CloudTraceDatasource) CreateOauthClient(ctx context.Context, headers map[string]string) (*cloudtrace.Client, error) {
-	client, err := cloudtrace.NewClientWithPassThrough(ctx, headers, d.universeDomain)
+	resolvedUD, err := cloudtrace.ResolveUniverseDomain(d.universeDomain)
+	if err != nil {
+		return nil, fmt.Errorf("create oauth client: %s", sanitizeErrorMessage(err))
+	}
+	client, err := cloudtrace.NewClientWithPassThrough(ctx, headers, resolvedUD)
 	if err != nil {
 		return nil, fmt.Errorf("create oauth client: %s", sanitizeErrorMessage(err))
 	}
