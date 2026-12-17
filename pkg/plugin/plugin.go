@@ -69,25 +69,54 @@ type config struct {
 	UniverseDomain              string `json:"universeDomain"`
 }
 
-// toServiceAccountJSON creates the serviceAccountJSON bytes from the config fields
+// toServiceAccountJSON creates the serviceAccountJSON bytes from the config
+// fields. token_uri is pinned to the server-trusted OAuth2 endpoint so a user
+// with datasources:write cannot redirect SA-signed JWT assertions to an
+// arbitrary host.
 func (c config) toServiceAccountJSON(privateKey string) ([]byte, error) {
+	resolvedUD, tokenURI, err := c.validateEndpoints()
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(serviceAccountJSON{
-		Type:        "service_account",
-		ProjectID:   c.DefaultProject,
-		PrivateKey:  privateKey,
-		ClientEmail: c.ClientEmail,
-		TokenURI:    c.TokenURI,
+		Type:           "service_account",
+		ProjectID:      c.DefaultProject,
+		PrivateKey:     privateKey,
+		ClientEmail:    c.ClientEmail,
+		TokenURI:       tokenURI,
+		UniverseDomain: resolvedUD,
 	})
+}
+
+// validateEndpoints rejects jsonData endpoint values that could cause Google
+// client libraries to send credentials to an untrusted host. jsonData is
+// writable by any Grafana user with datasources:write, so tokenUri and
+// universeDomain must match the server-trusted universe domain (googleapis.com
+// by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN when set on the Grafana server).
+func (c config) validateEndpoints() (resolvedUD string, tokenURI string, err error) {
+	resolvedUD, err = cloudtrace.ResolveUniverseDomain(c.UniverseDomain)
+	if err != nil {
+		return "", "", err
+	}
+	tokenURI, err = cloudtrace.AllowedTokenURI()
+	if err != nil {
+		return "", "", err
+	}
+	if c.TokenURI != "" && c.TokenURI != tokenURI {
+		return "", "", fmt.Errorf("tokenUri is restricted to %q", tokenURI)
+	}
+	return resolvedUD, tokenURI, nil
 }
 
 // serviceAccountJSON is the expected structure of a GCP Service Account credentials file
 // We mainly want to be able to pull out ProjectID to use as a default
 type serviceAccountJSON struct {
-	Type        string `json:"type"`
-	ProjectID   string `json:"project_id"`
-	PrivateKey  string `json:"private_key"`
-	ClientEmail string `json:"client_email"`
-	TokenURI    string `json:"token_uri"`
+	Type           string `json:"type"`
+	ProjectID      string `json:"project_id"`
+	PrivateKey     string `json:"private_key"`
+	ClientEmail    string `json:"client_email"`
+	TokenURI       string `json:"token_uri"`
+	UniverseDomain string `json:"universe_domain,omitempty"`
 }
 
 // resolveAuthType sets conf.AuthType (and conf.OAuthPassThru) to the
@@ -118,6 +147,12 @@ func NewCloudTraceDatasource(ctx context.Context, settings backend.DataSourceIns
 	}
 
 	resolveAuthType(&conf, settings.DecryptedSecureJSONData)
+
+	resolvedUD, _, err := conf.validateEndpoints()
+	if err != nil {
+		return nil, err
+	}
+	conf.UniverseDomain = resolvedUD
 
 	// For OAuth passthrough, we don't create a persistent client.
 	// Instead, a per-request client is created using the forwarded token.
@@ -564,14 +599,16 @@ func (d *CloudTraceDatasource) CheckHealth(ctx context.Context, req *backend.Che
 
 	var conf config
 	if err := json.Unmarshal(settings.JSONData, &conf); err != nil {
-		return healthError(fmt.Sprintf("failed to parse configuration: %s", sanitizeErrorMessage(err))), nil
+		log.DefaultLogger.Error("failed to parse configuration", "error", err)
+		return healthError("failed to parse configuration"), nil
 	}
 	resolveAuthType(&conf, settings.DecryptedSecureJSONData)
 
 	if conf.DefaultProject == "" && conf.AuthType == gceAuthentication {
 		proj, err := gceDefaultProject(ctx, "")
 		if err != nil {
-			return healthError(fmt.Sprintf("failed to get GCE default project: %s", sanitizeErrorMessage(err))), nil
+			log.DefaultLogger.Error("failed to get GCE default project", "error", err)
+			return healthError("failed to get GCE default project; check the configured credentials or set Default project in the data source settings"), nil
 		}
 		conf.DefaultProject = proj
 	}
@@ -586,7 +623,8 @@ func (d *CloudTraceDatasource) CheckHealth(ctx context.Context, req *backend.Che
 	if d.oauthPassThrough {
 		oauthClient, err := d.CreateOauthClient(ctx, req.Headers)
 		if err != nil {
-			return healthError(sanitizeErrorMessage(err)), nil
+			log.DefaultLogger.Error("failed to create OAuth client", "error", err)
+			return healthError(healthAuthErrorMessage), nil
 		}
 		client = oauthClient
 		defer client.Close()
@@ -600,7 +638,8 @@ func (d *CloudTraceDatasource) CheckHealth(ctx context.Context, req *backend.Che
 				Message: fmt.Sprintf("Successfully connected to GCP project %s, but %s", conf.DefaultProject, cloudtrace.ErrNoTraces),
 			}, nil
 		}
-		return healthError(fmt.Sprintf("failed to run test query: %s", sanitizeErrorMessage(err))), nil
+		log.DefaultLogger.Error("failed to run test query", "error", err)
+		return healthError(sanitizeHealthError(err)), nil
 	}
 
 	return &backend.CheckHealthResult{
@@ -639,6 +678,41 @@ type grpcStatusError interface {
 	GRPCStatus() *status.Status
 }
 
+const (
+	htmlErrorMessage = "The server returned an HTML error page instead of a valid API response. " +
+		"If you have configured a Universe Domain, please verify it is correct."
+	healthAuthErrorMessage = "failed to authenticate with the configured credentials"
+	healthTestErrorMessage = "failed to run test query; check the configured credentials and Grafana server logs for details"
+)
+
+// sanitizeHealthError formats an error for CheckHealth without returning raw
+// error text (such as OAuth token endpoint response bodies or internal transport
+// details). Genuine gRPC status errors are reduced to their status code and
+// message (dropping outer wrapper text and DebugInfo); per-RPC credential
+// failures, HTML responses, transport errors, and all non-gRPC errors map to
+// fixed messages.
+func sanitizeHealthError(err error) string {
+	var se grpcStatusError
+	if !errors.As(err, &se) {
+		return healthTestErrorMessage
+	}
+	st := se.GRPCStatus()
+	if st == nil {
+		return healthTestErrorMessage
+	}
+	desc := st.Message()
+	if htmlLikePattern.MatchString(desc) {
+		return htmlErrorMessage
+	}
+	if strings.Contains(desc, "per-RPC creds") || strings.Contains(desc, "oauth2:") || strings.Contains(desc, "cannot fetch token") {
+		return healthAuthErrorMessage
+	}
+	if strings.HasPrefix(desc, "transport:") || strings.Contains(desc, `desc = "transport:`) {
+		return healthTestErrorMessage
+	}
+	return fmt.Sprintf("failed to run test query: rpc error: code = %s desc = %s", st.Code(), desc)
+}
+
 // sanitizeErrorMessage cleans up raw error messages before they are shown in
 // Grafana:
 //   - For gRPC errors it keeps only the status code and message. The Cloud
@@ -659,12 +733,15 @@ func sanitizeErrorMessage(err error) string {
 	if !htmlLikePattern.MatchString(msg) {
 		return msg
 	}
-	return "The server returned an HTML error page instead of a valid API response. " +
-		"If you have configured a Universe Domain, please verify it is correct."
+	return htmlErrorMessage
 }
 
 func (d *CloudTraceDatasource) CreateOauthClient(ctx context.Context, headers map[string]string) (*cloudtrace.Client, error) {
-	client, err := cloudtrace.NewClientWithPassThrough(ctx, headers, d.universeDomain)
+	resolvedUD, err := cloudtrace.ResolveUniverseDomain(d.universeDomain)
+	if err != nil {
+		return nil, fmt.Errorf("create oauth client: %s", sanitizeErrorMessage(err))
+	}
+	client, err := cloudtrace.NewClientWithPassThrough(ctx, headers, resolvedUD)
 	if err != nil {
 		return nil, fmt.Errorf("create oauth client: %s", sanitizeErrorMessage(err))
 	}

@@ -1,4 +1,16 @@
 # Changelog
+## 1.5.1 (2026-12-17)
+* **Security:**
+  * Restrict datasource `tokenUri` and `universeDomain` endpoints to `https://oauth2.googleapis.com/token` and `googleapis.com` by default, and pin `token_uri` when building service account credentials, preventing users with datasource write access from redirecting authentication requests or credentials to untrusted hosts.
+  * Support custom universe domains (e.g. sovereign cloud environments) exclusively via the server-side `GOOGLE_CLOUD_UNIVERSE_DOMAIN` environment variable rather than arbitrary `jsonData` values.
+  * Stop returning raw non-gRPC, transport, or credential-fetch error text (such as OAuth token endpoint response bodies) in health check responses; log full details server-side and return fixed messages instead.
+* **Docs:**
+  * Remove the obsolete `Download` section from `README.md` (install the plugin from the Grafana catalog).
+* **Dependencies:**
+  * Update frontend transitive dev dependencies (`cross-spawn` to `7.1.2`, `websocket-driver` to `0.8.3`, `ws` to `8.23.3`) to resolve `osv-scanner` critical/high advisories flagged by Grafana plugin validation.
+* **Upgrade Notes:**
+  * **Custom Universe Domain:** Deployments using a non-default `universeDomain` (such as `s3nsapis.fr`) must now set `GOOGLE_CLOUD_UNIVERSE_DOMAIN=<domain>` on the Grafana server process (and add `forward_host_env_vars = googlecloud-trace-datasource` under `[plugins]` in `grafana.ini` on Grafana 12.4+). Datasource `jsonData.universeDomain` values that do not match the server-configured domain are rejected.
+
 ## 1.5.0 (2026-11-27)
 * **Span IDs are now 16-character lowercase hex** (the Cloud Trace v2, OpenTelemetry, and Cloud Logging `spanId` format) instead of decimal, and root spans no longer reference a parent span `0`. Trace-to-logs **Filter by span ID** now matches Cloud Logging entries. Update custom queries or workarounds that relied on decimal span IDs ([#24](https://github.com/GoogleCloudPlatform/cloud-trace-data-source-plugin/issues/24))
 * Fix the trace list failing when Cloud Trace returns a trace without a root span, show `ListTraces` errors (for example a missing permission or project) instead of an empty table, and return up to 100 traces when max data points is 0

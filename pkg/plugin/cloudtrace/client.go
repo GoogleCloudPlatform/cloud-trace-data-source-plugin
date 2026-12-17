@@ -19,6 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -36,7 +39,105 @@ import (
 	cloudtracepb "cloud.google.com/go/trace/apiv1/tracepb"
 )
 
-const testConnectionTimeWindow = time.Hour * 24 * 30 // 30 days
+const (
+	testConnectionTimeWindow = time.Hour * 24 * 30 // 30 days
+	// DefaultUniverseDomain is the default Google Cloud universe domain.
+	DefaultUniverseDomain = "googleapis.com"
+	// UniverseDomainEnvVar is the server-operator environment variable used to
+	// opt a Grafana instance into a non-default Google Cloud universe domain
+	// (e.g., sovereign clouds).
+	UniverseDomainEnvVar = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
+)
+
+// universeDomainPattern matches a strict lowercase DNS domain name consisting
+// of at least two dot-separated RFC 1123 labels (no scheme, port, path,
+// userinfo, whitespace, or trailing dot).
+var universeDomainPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
+func isValidUniverseDomainHost(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return false
+	}
+	lastDot := strings.LastIndexByte(host, '.')
+	if lastDot < 0 {
+		return false
+	}
+	// Reject all-numeric TLDs (such as non-canonical IPv4 literals like "127.1").
+	tld := host[lastDot+1:]
+	allDigits := true
+	for i := 0; i < len(tld); i++ {
+		if tld[i] < '0' || tld[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return false
+	}
+	return universeDomainPattern.MatchString(host)
+}
+
+func allowedUniverseDomain() (domain string, fromEnv bool, err error) {
+	raw := strings.TrimSpace(os.Getenv(UniverseDomainEnvVar))
+	if raw == "" {
+		return DefaultUniverseDomain, false, nil
+	}
+	normalized := strings.ToLower(raw)
+	if !isValidUniverseDomainHost(normalized) {
+		return "", false, fmt.Errorf("invalid %s environment variable: must be a valid DNS domain name", UniverseDomainEnvVar)
+	}
+	return normalized, true, nil
+}
+
+// AllowedUniverseDomain returns the single universe domain permitted for this
+// Grafana server: the GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable when
+// set by the server operator, otherwise DefaultUniverseDomain ("googleapis.com").
+func AllowedUniverseDomain() (string, error) {
+	domain, _, err := allowedUniverseDomain()
+	return domain, err
+}
+
+// AllowedTokenURI returns the canonical OAuth2 token endpoint for the server's
+// allowed universe domain (e.g., "https://oauth2.googleapis.com/token").
+func AllowedTokenURI() (string, error) {
+	ud, _, err := allowedUniverseDomain()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("https://oauth2.%s/token", ud), nil
+}
+
+// ResolveUniverseDomain validates a datasource-configured universeDomain
+// against the server-trusted AllowedUniverseDomain.
+//
+// Because datasource jsonData is writable by Grafana users with
+// datasources:write, arbitrary universeDomain values would redirect
+// credentialed requests to untrusted hosts. Only "" or the exact allowed
+// universe domain is permitted. When GOOGLE_CLOUD_UNIVERSE_DOMAIN is set by
+// the server operator, an empty configured value resolves to that domain so
+// service-account JSON and client options remain consistent.
+func ResolveUniverseDomain(configured string) (string, error) {
+	allowed, fromEnv, err := allowedUniverseDomain()
+	if err != nil {
+		return "", err
+	}
+	if configured != "" && configured != allowed {
+		if !fromEnv {
+			return "", fmt.Errorf(
+				"universeDomain is restricted to %q; to use a custom universe domain, set the %s environment variable on the Grafana server",
+				allowed, UniverseDomainEnvVar,
+			)
+		}
+		return "", fmt.Errorf("universeDomain is restricted to %q (configured via %s)", allowed, UniverseDomainEnvVar)
+	}
+	if configured == "" && fromEnv {
+		return allowed, nil
+	}
+	return configured, nil
+}
 
 // ErrNoTraces is returned by TestConnection when the project can be queried
 // but has no traces in the last testConnectionTimeWindow.
@@ -73,10 +174,14 @@ func universeDomainOpts(universeDomain string) []option.ClientOption {
 
 // NewClient creates a new Client using jsonCreds for authentication
 func NewClient(ctx context.Context, jsonCreds []byte, universeDomain string) (*Client, error) {
+	resolvedUD, err := ResolveUniverseDomain(universeDomain)
+	if err != nil {
+		return nil, err
+	}
 	opts := append([]option.ClientOption{
 		option.WithCredentialsJSON(jsonCreds),
 		option.WithUserAgent("googlecloud-trace-datasource"),
-	}, universeDomainOpts(universeDomain)...)
+	}, universeDomainOpts(resolvedUD)...)
 
 	client, err := trace.NewClient(ctx, opts...)
 	if err != nil {
@@ -96,9 +201,13 @@ func NewClient(ctx context.Context, jsonCreds []byte, universeDomain string) (*C
 
 // NewClientWithGCE creates a new Client using GCE metadata for authentication
 func NewClientWithGCE(ctx context.Context, universeDomain string) (*Client, error) {
+	resolvedUD, err := ResolveUniverseDomain(universeDomain)
+	if err != nil {
+		return nil, err
+	}
 	opts := append([]option.ClientOption{
 		option.WithUserAgent("googlecloud-trace-datasource"),
-	}, universeDomainOpts(universeDomain)...)
+	}, universeDomainOpts(resolvedUD)...)
 
 	client, err := trace.NewClient(ctx, opts...)
 	if err != nil {
@@ -118,10 +227,13 @@ func NewClientWithGCE(ctx context.Context, universeDomain string) (*Client, erro
 
 // NewClientWithImpersonation creates a new Client using service account impersonation
 func NewClientWithImpersonation(ctx context.Context, jsonCreds []byte, impersonateSA string, universeDomain string) (*Client, error) {
+	resolvedUD, err := ResolveUniverseDomain(universeDomain)
+	if err != nil {
+		return nil, err
+	}
 	var ts oauth2.TokenSource
-	var err error
 
-	impersonateOpts := append([]option.ClientOption{}, universeDomainOpts(universeDomain)...)
+	impersonateOpts := append([]option.ClientOption{}, universeDomainOpts(resolvedUD)...)
 
 	if jsonCreds == nil {
 		ts, err = impersonate.CredentialsTokenSource(ctx, impersonate.CredentialsConfig{
@@ -142,7 +254,7 @@ func NewClientWithImpersonation(ctx context.Context, jsonCreds []byte, impersona
 	opts := append([]option.ClientOption{
 		option.WithTokenSource(ts),
 		option.WithUserAgent("googlecloud-trace-datasource"),
-	}, universeDomainOpts(universeDomain)...)
+	}, universeDomainOpts(resolvedUD)...)
 
 	client, err := trace.NewClient(ctx, opts...)
 	if err != nil {
@@ -163,12 +275,16 @@ func NewClientWithImpersonation(ctx context.Context, jsonCreds []byte, impersona
 // NewClientWithAccessToken creates a new Client using an access token for authentication.
 // Since the datasource is re-created whenever the token changes, we can treat this token as static.
 func NewClientWithAccessToken(ctx context.Context, accessToken string, universeDomain string) (*Client, error) {
+	resolvedUD, err := ResolveUniverseDomain(universeDomain)
+	if err != nil {
+		return nil, err
+	}
 	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: accessToken})
 
 	opts := append([]option.ClientOption{
 		option.WithTokenSource(ts),
 		option.WithUserAgent("googlecloud-trace-datasource"),
-	}, universeDomainOpts(universeDomain)...)
+	}, universeDomainOpts(resolvedUD)...)
 
 	client, err := trace.NewClient(ctx, opts...)
 	if err != nil {
@@ -189,6 +305,10 @@ func NewClientWithAccessToken(ctx context.Context, accessToken string, universeD
 
 // NewClientWithPassThrough creates a new Client using OAuth browser credentials
 func NewClientWithPassThrough(ctx context.Context, headers map[string]string, universeDomain string) (*Client, error) {
+	resolvedUD, err := ResolveUniverseDomain(universeDomain)
+	if err != nil {
+		return nil, err
+	}
 	token, found := strings.CutPrefix(headers["Authorization"], "Bearer ")
 	if !found || token == "" {
 		return nil, errors.New("missing or invalid Authorization header")
@@ -201,7 +321,7 @@ func NewClientWithPassThrough(ctx context.Context, headers map[string]string, un
 			}),
 		),
 		option.WithUserAgent("googlecloud-trace-datasource"),
-	}, universeDomainOpts(universeDomain)...)
+	}, universeDomainOpts(resolvedUD)...)
 
 	client, err := trace.NewClient(ctx, opts...)
 	if err != nil {
