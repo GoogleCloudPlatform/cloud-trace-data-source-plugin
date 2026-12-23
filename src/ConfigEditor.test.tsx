@@ -308,11 +308,11 @@ describe('ConfigEditor authentication controls', () => {
     expect(inputs[0]).toHaveValue('p');
   });
 
-  it('documents GOOGLE_CLOUD_UNIVERSE_DOMAIN requirement and updates universeDomain', () => {
+  it('documents allowed universe domains and updates universeDomain', () => {
     const onOptionsChange = jest.fn();
     render(<ConfigEditor options={makeOptions({ universeDomain: '' })} onOptionsChange={onOptionsChange} />);
 
-    expect(screen.getByText(/GOOGLE_CLOUD_UNIVERSE_DOMAIN/)).toBeInTheDocument();
+    expect(screen.getByText(/googleapis\.com,\s*s3nsapis\.fr/)).toBeInTheDocument();
 
     const input = screen.getByLabelText(/^Universe Domain/);
     fireEvent.change(input, { target: { value: 's3nsapis.fr' } });

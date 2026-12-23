@@ -1,4 +1,13 @@
 # Changelog
+## 1.5.2 (2026-12-23)
+* **Security:**
+  * Stop reading the `GOOGLE_CLOUD_UNIVERSE_DOMAIN` environment variable, which Grafana does not permit for catalog plugins. The data source `universeDomain` setting is now validated against a built-in allowlist (`googleapis.com`, `s3nsapis.fr`), with `tokenUri` pinned to the matching `https://oauth2.<universeDomain>/token` endpoint.
+* **Dependencies:**
+  * Build with Go `1.27.5` and update `golang.org/x/net` to `v0.64.0` (`golang.org/x/crypto` to `v0.60.0`) to pick up standard-library and `x/net` security fixes reported by govulncheck.
+  * Update frontend build and test dependencies: `parse5` `8.1.1` (CVE-2026-133245), `glob` `14.0.6`, `terser` `5.51.4`, `protobufjs` `7.6.6`, and `semver` `7.8.6` (#120, #121, #123, #125, #126).
+* **Upgrade Notes:**
+  * **Custom Universe Domain:** `GOOGLE_CLOUD_UNIVERSE_DOMAIN` is no longer used. For S3NS (`s3nsapis.fr`), set `universeDomain: s3nsapis.fr` directly in the data source settings or provisioning YAML (an empty `universeDomain` now always means `googleapis.com`), and you can remove `GOOGLE_CLOUD_UNIVERSE_DOMAIN` (and `forward_host_env_vars` if it was only added for it).
+
 ## 1.5.1 (2026-12-17)
 * **Security:**
   * Restrict datasource `tokenUri` and `universeDomain` endpoints to `https://oauth2.googleapis.com/token` and `googleapis.com` by default, and pin `token_uri` when building service account credentials, preventing users with datasource write access from redirecting authentication requests or credentials to untrusted hosts.

@@ -70,8 +70,8 @@ type config struct {
 }
 
 // toServiceAccountJSON creates the serviceAccountJSON bytes from the config
-// fields. token_uri is pinned to the server-trusted OAuth2 endpoint so a user
-// with datasources:write cannot redirect SA-signed JWT assertions to an
+// fields. token_uri is pinned to the allowlisted universe's OAuth2 endpoint so
+// a user with datasources:write cannot redirect SA-signed JWT assertions to an
 // arbitrary host.
 func (c config) toServiceAccountJSON(privateKey string) ([]byte, error) {
 	resolvedUD, tokenURI, err := c.validateEndpoints()
@@ -90,15 +90,15 @@ func (c config) toServiceAccountJSON(privateKey string) ([]byte, error) {
 
 // validateEndpoints rejects jsonData endpoint values that could cause Google
 // client libraries to send credentials to an untrusted host. jsonData is
-// writable by any Grafana user with datasources:write, so tokenUri and
-// universeDomain must match the server-trusted universe domain (googleapis.com
-// by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN when set on the Grafana server).
+// writable by any Grafana user with datasources:write, so universeDomain must
+// be empty or in cloudtrace.AllowedUniverseDomains, and tokenUri must be empty
+// or the matching https://oauth2.<universeDomain>/token endpoint.
 func (c config) validateEndpoints() (resolvedUD string, tokenURI string, err error) {
 	resolvedUD, err = cloudtrace.ResolveUniverseDomain(c.UniverseDomain)
 	if err != nil {
 		return "", "", err
 	}
-	tokenURI, err = cloudtrace.AllowedTokenURI()
+	tokenURI, err = cloudtrace.AllowedTokenURI(resolvedUD)
 	if err != nil {
 		return "", "", err
 	}
