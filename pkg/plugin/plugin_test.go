@@ -961,7 +961,6 @@ func testPrivateKeyPEM(t *testing.T) string {
 }
 
 func TestNewCloudTraceDatasource_EndpointValidation(t *testing.T) {
-	t.Setenv(cloudtrace.UniverseDomainEnvVar, "")
 	pemKey := testPrivateKeyPEM(t)
 
 	t.Run("rejects attacker tokenUri with impersonation and makes no outbound call", func(t *testing.T) {
@@ -1139,11 +1138,10 @@ func TestNewCloudTraceDatasource_EndpointValidation(t *testing.T) {
 	})
 }
 
-func TestNewCloudTraceDatasource_CustomUniverseDomainViaEnv(t *testing.T) {
-	t.Setenv(cloudtrace.UniverseDomainEnvVar, "s3nsapis.fr")
+func TestNewCloudTraceDatasource_AllowlistedUniverseDomain(t *testing.T) {
 	pemKey := testPrivateKeyPEM(t)
 
-	t.Run("accepts matching universeDomain and tokenUri for JWT", func(t *testing.T) {
+	t.Run("accepts matching s3nsapis.fr universeDomain and tokenUri for JWT", func(t *testing.T) {
 		inst, err := NewCloudTraceDatasource(context.Background(), backend.DataSourceInstanceSettings{
 			JSONData: json.RawMessage(`{
 				"authenticationType": "jwt",
@@ -1160,10 +1158,11 @@ func TestNewCloudTraceDatasource_CustomUniverseDomainViaEnv(t *testing.T) {
 		require.Equal(t, "s3nsapis.fr", ds.universeDomain)
 	})
 
-	t.Run("empty jsonData universeDomain resolves to server env for JWT and oauthPassthrough", func(t *testing.T) {
+	t.Run("pins token_uri to matching allowlisted universeDomain when tokenUri is omitted", func(t *testing.T) {
 		saBytes, err := (config{
 			ClientEmail:    "sa@s3ns-project.iam.gserviceaccount.com",
 			DefaultProject: "s3ns:project-1",
+			UniverseDomain: "s3nsapis.fr",
 		}).toServiceAccountJSON(pemKey)
 		require.NoError(t, err)
 
@@ -1171,42 +1170,26 @@ func TestNewCloudTraceDatasource_CustomUniverseDomainViaEnv(t *testing.T) {
 		require.NoError(t, json.Unmarshal(saBytes, &parsed))
 		require.Equal(t, "https://oauth2.s3nsapis.fr/token", parsed.TokenURI)
 		require.Equal(t, "s3nsapis.fr", parsed.UniverseDomain)
-
-		inst, err := NewCloudTraceDatasource(context.Background(), backend.DataSourceInstanceSettings{
-			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@s3ns-project.iam.gserviceaccount.com","defaultProject":"s3ns:project-1"}`),
-			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
-		})
-		require.NoError(t, err)
-		ds := inst.(*CloudTraceDatasource)
-		defer ds.Dispose()
-		require.Equal(t, "s3nsapis.fr", ds.universeDomain)
-
-		oauthInst, err := NewCloudTraceDatasource(context.Background(), backend.DataSourceInstanceSettings{
-			JSONData: json.RawMessage(`{"oauthPassThru":true,"authenticationType":"oauthPassthrough","defaultProject":"s3ns:project-1"}`),
-		})
-		require.NoError(t, err)
-		oauthDS := oauthInst.(*CloudTraceDatasource)
-		require.Equal(t, "s3nsapis.fr", oauthDS.universeDomain)
 	})
 
-	t.Run("rejects mismatched universeDomain or tokenUri even when env is set", func(t *testing.T) {
+	t.Run("rejects mismatched universeDomain/tokenUri pairs and non-allowlisted domains", func(t *testing.T) {
 		_, err := NewCloudTraceDatasource(context.Background(), backend.DataSourceInstanceSettings{
 			JSONData:                json.RawMessage(`{"authenticationType":"accessToken","defaultProject":"s3ns:project-1","universeDomain":"attacker.example"}`),
 			DecryptedSecureJSONData: map[string]string{"accessToken": "sovereign-token"},
 		})
-		require.ErrorContains(t, err, `universeDomain is restricted to "s3nsapis.fr"`)
-
-		_, err = NewCloudTraceDatasource(context.Background(), backend.DataSourceInstanceSettings{
-			JSONData:                json.RawMessage(`{"authenticationType":"accessToken","defaultProject":"s3ns:project-1","universeDomain":"googleapis.com"}`),
-			DecryptedSecureJSONData: map[string]string{"accessToken": "sovereign-token"},
-		})
-		require.ErrorContains(t, err, `universeDomain is restricted to "s3nsapis.fr"`)
+		require.ErrorContains(t, err, "universeDomain is restricted")
 
 		_, err = NewCloudTraceDatasource(context.Background(), backend.DataSourceInstanceSettings{
 			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@s3ns-project.iam.gserviceaccount.com","defaultProject":"s3ns:project-1","tokenUri":"https://oauth2.googleapis.com/token","universeDomain":"s3nsapis.fr"}`),
 			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
 		})
 		require.ErrorContains(t, err, `tokenUri is restricted to "https://oauth2.s3nsapis.fr/token"`)
+
+		_, err = NewCloudTraceDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@test-project.iam.gserviceaccount.com","defaultProject":"test-project","tokenUri":"https://oauth2.s3nsapis.fr/token"}`),
+			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
+		})
+		require.ErrorContains(t, err, `tokenUri is restricted to "https://oauth2.googleapis.com/token"`)
 	})
 }
 

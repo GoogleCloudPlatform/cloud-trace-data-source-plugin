@@ -175,7 +175,7 @@ const connectionOptions = (props: Props) => {
     <>
       <Field
         label="Universe Domain"
-        description="Optional. Defaults to googleapis.com. Custom domains require setting GOOGLE_CLOUD_UNIVERSE_DOMAIN on the Grafana server (and forwarding host env vars on Grafana 12.4+)."
+        description="Optional. Leave empty for googleapis.com (default). Supported values: googleapis.com, s3nsapis.fr."
         htmlFor="universe-domain"
       >
         <Input
