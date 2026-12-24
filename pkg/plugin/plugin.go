@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"strings"
@@ -280,11 +281,11 @@ func NewCloudTraceDatasource(ctx context.Context, settings backend.DataSourceIns
 
 	authHTTPClient, err := buildAuthHTTPClient(ctx, settings)
 	if err != nil {
-		return nil, fmt.Errorf("configure http client: %s", cloudtrace.SanitizeError(err, httpSettingsErrorMessage))
+		return nil, setupError("configure http client", err, httpSettingsErrorMessage)
 	}
 	metadataHTTPClient, err := buildMetadataHTTPClient(ctx, settings)
 	if err != nil {
-		return nil, fmt.Errorf("configure metadata http client: %s", cloudtrace.SanitizeError(err, httpSettingsErrorMessage))
+		return nil, setupError("configure metadata http client", err, httpSettingsErrorMessage)
 	}
 
 	// For OAuth passthrough, we don't create a persistent client.
@@ -334,7 +335,7 @@ func NewCloudTraceDatasource(ctx context.Context, settings backend.DataSourceIns
 	}
 
 	if client_err != nil {
-		return nil, fmt.Errorf("create client: %s", cloudtrace.SanitizeError(client_err, clientInitErrorMessage))
+		return nil, setupError("create client", client_err, clientInitErrorMessage)
 	}
 
 	return &CloudTraceDatasource{
@@ -343,6 +344,31 @@ func NewCloudTraceDatasource(ctx context.Context, settings backend.DataSourceIns
 		authHTTPClient:     authHTTPClient,
 		metadataHTTPClient: metadataHTTPClient,
 	}, nil
+}
+
+// setupError returns a datasource creation error that carries only a sanitized
+// message. Creating a datasource sends nothing to Google, so when that message
+// is a generic one, the cause is a local settings or file error (for example a
+// missing credentials file). It is logged here because nothing else would report
+// it. Private key parsing errors have their own message and are never logged as
+// is.
+func setupError(step string, err error, fallback string) error {
+	msg := cloudtrace.SanitizeError(err, fallback)
+	if msg == fallback || msg == cloudtrace.AuthErrorMessage {
+		log.DefaultLogger.Error("failed to set up the data source", "step", step, "error", localErrorCause(err))
+	}
+	return fmt.Errorf("%s: %s", step, msg)
+}
+
+// localErrorCause returns the text of a datasource creation error for the server
+// log. File errors quote the configured path, which is the secret itself when a
+// key was pasted where its path belongs, so only the system's reason is kept.
+func localErrorCause(err error) string {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return "cannot read the configured file: " + pathErr.Err.Error()
+	}
+	return err.Error()
 }
 
 // CloudTraceDatasource is an example datasource which can respond to data queries, reports
@@ -536,7 +562,7 @@ func (d *CloudTraceDatasource) query(ctx context.Context, pCtx backend.PluginCon
 	if q.QueryType == "" {
 		f, err := d.getTracesTableFrame(ctx, q, query, client)
 		if err != nil {
-			response.Error = fmt.Errorf("filter query: %s", sanitizeErrorMessage(err))
+			response.Error = fmt.Errorf("filter query: %s", sanitizeFilterQueryError(err))
 			return response
 		}
 
@@ -826,7 +852,7 @@ const (
 // HTML pages, internal transport details, or gRPC DebugInfo).
 func sanitizeHealthError(err error) string {
 	sanitized := cloudtrace.SanitizeError(err, healthTestErrorMessage)
-	if strings.HasPrefix(sanitized, "rpc error:") {
+	if strings.HasPrefix(sanitized, "rpc error:") || sanitized == cloudtrace.TimeoutErrorMessage {
 		return "failed to run test query: " + sanitized
 	}
 	return sanitized
@@ -836,6 +862,16 @@ func sanitizeHealthError(err error) string {
 // logged or returned in resource and query responses.
 func sanitizeErrorMessage(err error) string {
 	return cloudtrace.SanitizeError(err, defaultErrorMessage)
+}
+
+// sanitizeFilterQueryError is sanitizeErrorMessage plus advice for trace
+// searches that timed out.
+func sanitizeFilterQueryError(err error) string {
+	msg := sanitizeErrorMessage(err)
+	if msg == cloudtrace.TimeoutErrorMessage {
+		msg += "; try a shorter time range or a more specific filter"
+	}
+	return msg
 }
 
 func wrapOAuthClientError(err error) error {
