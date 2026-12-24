@@ -1,4 +1,11 @@
 # Changelog
+## 1.5.3 (2026-12-24)
+* **Security:**
+  * Route outbound credential, service account impersonation, and GCE metadata HTTP requests through scoped Grafana plugin SDK `backend/httpclient` clients instead of the Google library defaults (honoring data source HTTP timeouts and `pluginsForceTls13` while excluding `BasicAuth`, custom headers, `tlsSkipVerify`, and per-request contextual middlewares such as HAR capture so token traffic is never recorded; closing idle connections on disposal; and bypassing `HTTP_PROXY` with short timeouts for link-local metadata requests).
+  * Sanitize upstream and credential errors across both `Error`-level server logs and query, resource, health check, and client initialization responses (keeping genuine non-credential gRPC status codes and messages without outer wrapper text or `DebugInfo`, local validation errors, and at most an allowlisted OAuth2 error code or HTTP status code for credential failures), preventing raw OAuth2/IAM response bodies or HTML error pages from leaking.
+* **Dependencies:**
+  * Replace `github.com/grafana/grafana-google-sdk-go` with direct `cloud.google.com/go/auth` and `cloud.google.com/go/compute/metadata` dependencies (keeping `go 1.27.3` and `toolchain go1.27.5`).
+
 ## 1.5.2 (2026-12-23)
 * **Security:**
   * Stop reading the `GOOGLE_CLOUD_UNIVERSE_DOMAIN` environment variable, which Grafana does not permit for catalog plugins. The data source `universeDomain` setting is now validated against a built-in allowlist (`googleapis.com`, `s3nsapis.fr`), with `tokenUri` pinned to the matching `https://oauth2.<universeDomain>/token` endpoint.
