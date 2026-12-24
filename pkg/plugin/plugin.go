@@ -183,7 +183,57 @@ func buildAuthHTTPClient(ctx context.Context, settings backend.DataSourceInstanc
 			MaxVersion: tls.VersionTLS13,
 		}
 	}
-	return httpclient.New(authHTTPOpts)
+	return newCredentialHTTPClient(authHTTPOpts)
+}
+
+// credentialClientMiddlewares returns the SDK default middlewares without
+// ContextualMiddleware (and without BasicAuth, CustomHeaders and
+// ResponseLimit, which have nothing to apply here). Middlewares attached to a
+// request context, such as the SDK's HAR capture for Grafana diagnostics
+// bundles, record request and response bodies, and credential traffic must
+// never reach them: token responses carry access tokens, and user credential
+// refresh requests carry the refresh token and client secret.
+func credentialClientMiddlewares() []httpclient.Middleware {
+	return []httpclient.Middleware{
+		httpclient.TracingMiddleware(nil),
+		httpclient.DataSourceMetricsMiddleware(),
+		httpclient.UserAgentMiddleware(),
+		httpclient.ErrorSourceMiddleware(),
+	}
+}
+
+// idleClosingTransport lets http.Client.CloseIdleConnections reach the SDK
+// client's underlying *http.Transport: the SDK middleware chain (a
+// RoundTripperFunc) does not implement CloseIdleConnections itself.
+type idleClosingTransport struct {
+	http.RoundTripper
+	base *http.Transport
+}
+
+func (t *idleClosingTransport) CloseIdleConnections() {
+	t.base.CloseIdleConnections()
+}
+
+// newCredentialHTTPClient builds a Grafana SDK HTTP client for credential and
+// metadata traffic with credentialClientMiddlewares.
+func newCredentialHTTPClient(opts httpclient.Options) (*http.Client, error) {
+	opts.Middlewares = credentialClientMiddlewares()
+	var base *http.Transport
+	configure := opts.ConfigureTransport
+	opts.ConfigureTransport = func(o httpclient.Options, transport *http.Transport) {
+		if configure != nil {
+			configure(o, transport)
+		}
+		base = transport
+	}
+	client, err := httpclient.New(opts)
+	if err != nil {
+		return nil, err
+	}
+	if base != nil {
+		client.Transport = &idleClosingTransport{RoundTripper: client.Transport, base: base}
+	}
+	return client, nil
 }
 
 // buildMetadataHTTPClient builds the Grafana SDK HTTP client used for link-local
@@ -205,7 +255,7 @@ func buildMetadataHTTPClient(ctx context.Context, settings backend.DataSourceIns
 	if timeouts.Timeout == 0 || timeouts.Timeout > metadataRequestTimeout {
 		timeouts.Timeout = metadataRequestTimeout
 	}
-	return httpclient.New(httpclient.Options{
+	return newCredentialHTTPClient(httpclient.Options{
 		Timeouts: &timeouts,
 		ConfigureTransport: func(_ httpclient.Options, transport *http.Transport) {
 			transport.Proxy = nil
@@ -230,11 +280,11 @@ func NewCloudTraceDatasource(ctx context.Context, settings backend.DataSourceIns
 
 	authHTTPClient, err := buildAuthHTTPClient(ctx, settings)
 	if err != nil {
-		return nil, fmt.Errorf("configure http client: %s", sanitizeErrorMessage(err))
+		return nil, fmt.Errorf("configure http client: %s", cloudtrace.SanitizeError(err, httpSettingsErrorMessage))
 	}
 	metadataHTTPClient, err := buildMetadataHTTPClient(ctx, settings)
 	if err != nil {
-		return nil, fmt.Errorf("configure metadata http client: %s", sanitizeErrorMessage(err))
+		return nil, fmt.Errorf("configure metadata http client: %s", cloudtrace.SanitizeError(err, httpSettingsErrorMessage))
 	}
 
 	// For OAuth passthrough, we don't create a persistent client.
@@ -284,7 +334,7 @@ func NewCloudTraceDatasource(ctx context.Context, settings backend.DataSourceIns
 	}
 
 	if client_err != nil {
-		return nil, fmt.Errorf("create client: %s", sanitizeErrorMessage(client_err))
+		return nil, fmt.Errorf("create client: %s", cloudtrace.SanitizeError(client_err, clientInitErrorMessage))
 	}
 
 	return &CloudTraceDatasource{
@@ -311,7 +361,7 @@ type CloudTraceDatasource struct {
 func (d *CloudTraceDatasource) Dispose() {
 	if d.client != nil {
 		if err := d.client.Close(); err != nil {
-			log.DefaultLogger.Error("failed closing client", "error", sanitizeErrorMessage(err))
+			cloudtrace.LogSanitizedError("failed closing client", err, defaultErrorMessage)
 		}
 	}
 	if d.authHTTPClient != nil {
@@ -365,8 +415,7 @@ func (d *CloudTraceDatasource) CallResource(ctx context.Context, req *backend.Ca
 	if resource == "gceDefaultProject" {
 		proj, err := gceDefaultProject(ctx, d.authHTTPClient, d.metadataHTTPClient)
 		if err != nil {
-			sanitized := cloudtrace.SanitizeError(err, gceDefaultProjectErrorMessage)
-			log.DefaultLogger.Error("problem getting GCE default project", "error", sanitized)
+			sanitized := cloudtrace.LogSanitizedError("problem getting GCE default project", err, gceDefaultProjectErrorMessage)
 			return sender.Send(&backend.CallResourceResponse{
 				Status: http.StatusBadGateway,
 				Body:   jsonErrorBody(sanitized),
@@ -396,8 +445,7 @@ func (d *CloudTraceDatasource) CallResource(ctx context.Context, req *backend.Ca
 
 		projects, err := client.ListProjects(ctx, searchQuery)
 		if err != nil {
-			sanitized := sanitizeErrorMessage(err)
-			log.DefaultLogger.Error("problem listing projects", "error", sanitized)
+			sanitized := cloudtrace.LogSanitizedError("problem listing projects", err, defaultErrorMessage)
 			return sender.Send(&backend.CallResourceResponse{
 				Status: http.StatusBadGateway,
 				Body:   jsonErrorBody(sanitized),
@@ -704,7 +752,7 @@ func (d *CloudTraceDatasource) CheckHealth(ctx context.Context, req *backend.Che
 	if conf.DefaultProject == "" && conf.AuthType == gceAuthentication {
 		proj, err := gceDefaultProject(ctx, d.authHTTPClient, d.metadataHTTPClient)
 		if err != nil {
-			log.DefaultLogger.Error("failed to get GCE default project", "error", cloudtrace.SanitizeError(err, gceDefaultProjectErrorMessage))
+			cloudtrace.LogSanitizedError("failed to get GCE default project", err, gceDefaultProjectErrorMessage)
 			return healthError(gceDefaultProjectErrorMessage), nil
 		}
 		conf.DefaultProject = proj
@@ -720,7 +768,7 @@ func (d *CloudTraceDatasource) CheckHealth(ctx context.Context, req *backend.Che
 	if d.oauthPassThrough {
 		oauthClient, err := d.CreateOauthClient(ctx, req.Headers)
 		if err != nil {
-			log.DefaultLogger.Error("failed to create OAuth client", "error", sanitizeErrorMessage(err))
+			cloudtrace.LogSanitizedError("failed to create OAuth client", err, defaultErrorMessage)
 			return healthError(healthAuthErrorMessage), nil
 		}
 		client = oauthClient
@@ -735,9 +783,8 @@ func (d *CloudTraceDatasource) CheckHealth(ctx context.Context, req *backend.Che
 				Message: fmt.Sprintf("Successfully connected to GCP project %s, but %s", conf.DefaultProject, cloudtrace.ErrNoTraces),
 			}, nil
 		}
-		sanitized := sanitizeHealthError(err)
-		log.DefaultLogger.Error("failed to run test query", "error", sanitized)
-		return healthError(sanitized), nil
+		cloudtrace.LogSanitizedError("failed to run test query", err, healthTestErrorMessage)
+		return healthError(sanitizeHealthError(err)), nil
 	}
 
 	return &backend.CheckHealthResult{
@@ -770,6 +817,8 @@ const (
 	healthTestErrorMessage        = "failed to run test query; check the configured credentials and data source settings"
 	defaultErrorMessage           = "request failed; check the configured credentials and data source settings"
 	gceDefaultProjectErrorMessage = "failed to get GCE default project; check the configured credentials or set Default project in the data source settings"
+	clientInitErrorMessage        = "failed to initialize the configured credentials; check the data source settings"
+	httpSettingsErrorMessage      = "invalid data source HTTP settings"
 )
 
 // sanitizeHealthError formats an error for CheckHealth without returning or

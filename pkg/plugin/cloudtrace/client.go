@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/auth"
@@ -134,6 +135,19 @@ type metadataTokenProvider struct {
 	scopes []string
 }
 
+// computeTokenMetadata is the token metadata cloud.google.com/go/auth sets on
+// its own GCE metadata server tokens. The auth gRPC and HTTP transports skip
+// their per-request universe-domain check for tokens marked this way, so
+// without it every RPC would query the metadata server's universe domain.
+var computeTokenMetadata = map[string]interface{}{
+	"auth.google.tokenSource":    "compute-metadata",
+	"auth.google.serviceAccount": "default",
+}
+
+// metadataUniverseDomainTimeout matches the timeout cloud.google.com/go/auth
+// applies to universe domain lookups on the metadata server.
+const metadataUniverseDomainTimeout = time.Second
+
 func (p *metadataTokenProvider) Token(ctx context.Context) (*auth.Token, error) {
 	suffix := "instance/service-accounts/default/token"
 	if len(p.scopes) > 0 {
@@ -157,10 +171,44 @@ func (p *metadataTokenProvider) Token(ctx context.Context) (*auth.Token, error) 
 		return nil, errors.New("metadata: incomplete token response")
 	}
 	return &auth.Token{
-		Value:  res.AccessToken,
-		Type:   res.TokenType,
-		Expiry: time.Now().Add(time.Duration(res.ExpiresInSec) * time.Second),
+		Value:    res.AccessToken,
+		Type:     res.TokenType,
+		Expiry:   time.Now().Add(time.Duration(res.ExpiresInSec) * time.Second),
+		Metadata: computeTokenMetadata,
 	}, nil
+}
+
+// metadataUniverseDomainProvider reads the universe domain from the metadata
+// server once and caches it (failed lookups are retried on the next call),
+// like cloud.google.com/go/auth's own GCE universe domain provider.
+type metadataUniverseDomainProvider struct {
+	client *metadata.Client
+	mu     sync.Mutex
+	value  string
+}
+
+func (p *metadataUniverseDomainProvider) GetProperty(ctx context.Context) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.value != "" {
+		return p.value, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, metadataUniverseDomainTimeout)
+	defer cancel()
+	ud, err := p.client.GetWithContext(ctx, "universe/universe-domain")
+	if err != nil {
+		var notDefined metadata.NotDefinedError
+		if !errors.As(err, &notDefined) {
+			return "", err
+		}
+		ud = ""
+	}
+	ud = strings.TrimSpace(ud)
+	if ud == "" {
+		ud = DefaultUniverseDomain
+	}
+	p.value = ud
+	return ud, nil
 }
 
 func newMetadataCredentials(mc *metadata.Client, scopes []string) *auth.Credentials {
@@ -173,22 +221,28 @@ func newMetadataCredentials(mc *metadata.Client, scopes []string) *auth.Credenti
 		ProjectIDProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
 			return mc.ProjectIDWithContext(ctx)
 		}),
-		UniverseDomainProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
-			ud, err := mc.GetWithContext(ctx, "universe/universe-domain")
-			if err != nil {
-				var notDefined metadata.NotDefinedError
-				if errors.As(err, &notDefined) {
-					return DefaultUniverseDomain, nil
-				}
-				return "", err
-			}
-			ud = strings.TrimSpace(ud)
-			if ud == "" {
-				return DefaultUniverseDomain, nil
-			}
-			return ud, nil
-		}),
+		UniverseDomainProvider: &metadataUniverseDomainProvider{client: mc},
 	})
+}
+
+// usesCertificateCredentialSource reports whether credsJSON is an
+// external_account (workload identity federation) configuration whose subject
+// token is an X.509 workload certificate.
+func usesCertificateCredentialSource(credsJSON []byte) bool {
+	var f struct {
+		Type             string `json:"type"`
+		CredentialSource *struct {
+			Certificate json.RawMessage `json:"certificate"`
+		} `json:"credential_source"`
+	}
+	if err := json.Unmarshal(credsJSON, &f); err != nil {
+		return false
+	}
+	if f.Type != string(credentials.ExternalAccount) || f.CredentialSource == nil {
+		return false
+	}
+	cert := strings.TrimSpace(string(f.CredentialSource.Certificate))
+	return cert != "" && cert != "null"
 }
 
 func buildAuthCreds(jsonCreds []byte, universeDomain string, authHTTPClient, metadataHTTPClient *http.Client, scopes []string, useSelfSignedJWT bool) (*auth.Credentials, error) {
@@ -215,6 +269,17 @@ func buildAuthCreds(jsonCreds []byte, universeDomain string, authHTTPClient, met
 			return nil, errors.New("metadata http client is required")
 		}
 		return newMetadataCredentials(metadata.NewClient(metadataHTTPClient), scopes), nil
+	}
+	// X.509 workload identity federation exchanges the workload certificate
+	// with STS over mTLS. When DetectOptions.Client is set, the auth library
+	// uses that client as is (without the certificate) for configurations that
+	// use use_default_certificate_config, so the exchange fails. Only the auth
+	// library can build the client with the certificate it resolves from the
+	// certificate configuration, so rebuild these credentials without Client.
+	if usesCertificateCredentialSource(creds.JSON()) {
+		certOpts := *detectOpts
+		certOpts.Client = nil
+		return credentials.NewCredentialsFromJSON(credentials.ExternalAccount, creds.JSON(), &certOpts)
 	}
 	return creds, nil
 }
@@ -535,7 +600,7 @@ func (c *Client) ListTraces(ctx context.Context, q *TracesQuery) ([]*cloudtracep
 			break
 		}
 		if err != nil {
-			log.DefaultLogger.Error("error getting page", "error", SanitizeError(err, "failed to list traces"))
+			LogSanitizedError("error getting page", err, "failed to list traces")
 			return nil, err
 		}
 

@@ -24,6 +24,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,6 +38,7 @@ import (
 	"github.com/GoogleCloudPlatform/cloud-trace-data-source-plugin/pkg/plugin/mocks"
 	"github.com/googleapis/gax-go/v2/apierror"
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	"github.com/grafana/grafana-plugin-sdk-go/backend/httpclient"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/proxy"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
@@ -558,7 +560,7 @@ func TestSanitizeErrorMessage_ImpersonationAndAuthErrors(t *testing.T) {
 		{
 			name:      "non-gRPC impersonate body",
 			err:       errors.New(`impersonate: status code 403: {"error":{"message":"RAW_IAM_BODY"}}`),
-			want:      defaultErrorMessage,
+			want:      impersonationFailedMessage("403"),
 			forbidden: "RAW_IAM_BODY",
 		},
 		{
@@ -570,13 +572,13 @@ func TestSanitizeErrorMessage_ImpersonationAndAuthErrors(t *testing.T) {
 		{
 			name:      "gRPC per-RPC creds wraps impersonate body",
 			err:       status.Error(codes.Unauthenticated, `transport: per-RPC creds failed due to error: impersonate: status code 403: {"error":"SECRET_TOKEN_RESP"}`),
-			want:      healthAuthErrorMessage,
+			want:      impersonationFailedMessage("403"),
 			forbidden: "SECRET_TOKEN_RESP",
 		},
 		{
 			name:      "gRPC direct impersonate prefix",
 			err:       status.Error(codes.Unauthenticated, `impersonate: status code 401: SECRET_TOKEN_RESP`),
-			want:      healthAuthErrorMessage,
+			want:      impersonationFailedMessage("401"),
 			forbidden: "SECRET_TOKEN_RESP",
 		},
 		{
@@ -687,10 +689,10 @@ func TestCallResource_ProjectsError(t *testing.T) {
 	var body map[string]string
 	err = json.Unmarshal(sender.resp.Body, &body)
 	require.NoError(t, err)
-	require.Equal(t, defaultErrorMessage, body["message"])
+	require.Equal(t, healthAuthErrorMessage+" (HTTP 400)", body["message"])
 	require.NotContains(t, body["message"], "RAW_PROJ_ERR")
 	require.NotContains(t, rec.joined(), "RAW_PROJ_ERR")
-	require.Contains(t, rec.joined(), defaultErrorMessage)
+	require.Contains(t, rec.joined(), healthAuthErrorMessage+" (HTTP 400)")
 	client.AssertExpectations(t)
 }
 
@@ -729,7 +731,7 @@ func TestCallResource_GCEDefaultProjectErrorAndClientForwarding(t *testing.T) {
 	require.Equal(t, 502, sender.resp.Status)
 	var body map[string]string
 	require.NoError(t, json.Unmarshal(sender.resp.Body, &body))
-	require.Equal(t, gceDefaultProjectErrorMessage, body["message"])
+	require.Equal(t, healthAuthErrorMessage+" (HTTP 400)", body["message"])
 	require.NotContains(t, rec.joined(), "RAW_GCE_ERR")
 }
 
@@ -926,7 +928,7 @@ func TestCheckHealth_TestConnectionError(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, backend.HealthStatusError, res.Status)
-	require.Equal(t, healthTestErrorMessage, res.Message)
+	require.Equal(t, healthAuthErrorMessage+" (HTTP 400)", res.Message)
 	require.NotContains(t, res.Message, "invalid_grant")
 	require.NotContains(t, res.Message, "token-body")
 	require.NotContains(t, rec.joined(), "invalid_grant")
@@ -965,7 +967,7 @@ func TestCheckHealth_TestConnectionGRPCAuthAndTransportErrors(t *testing.T) {
 		{
 			name:      "per-RPC creds wraps oauth2 body",
 			err:       fmt.Errorf("list traces: %w", status.Error(codes.Unauthenticated, `transport: per-RPC creds failed due to error: oauth2: "invalid_grant" "raw-oauth-body"`)),
-			want:      healthAuthErrorMessage,
+			want:      healthAuthErrorMessage + " (invalid_grant)",
 			forbidden: "raw-oauth-body",
 		},
 		{
@@ -1406,11 +1408,13 @@ func TestBuildHTTPClients_ScopingAndTLS13(t *testing.T) {
 	require.Empty(t, seenCustom)
 
 	// Metadata client caps timeout at 5s, bypasses HTTP_PROXY, and honors smaller configured timeouts.
-	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
-	t.Setenv("NO_PROXY", "")
+	// Go never proxies loopback addresses, so a request to an httptest server
+	// cannot show whether the proxy is bypassed: check the transport instead.
 	metaClient, err := buildMetadataHTTPClient(ctx, settings)
 	require.NoError(t, err)
 	require.Equal(t, metadataRequestTimeout, metaClient.Timeout)
+	require.Nil(t, baseTransport(t, metaClient).Proxy, "metadata client must not use HTTP_PROXY")
+	require.NotNil(t, baseTransport(t, authClient).Proxy, "control: the auth client honors proxy environment variables")
 	metaResp, err := metaClient.Get(plain.URL)
 	require.NoError(t, err)
 	_ = metaResp.Body.Close()
@@ -1446,7 +1450,110 @@ func TestNewCloudTraceDatasource_SanitizesClientInitErrorAndSetsHTTPClients(t *t
 			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@p.iam.gserviceaccount.com"}`),
 			DecryptedSecureJSONData: map[string]string{"privateKey": "NOT_A_PEM_KEY"},
 		})
-		require.ErrorContains(t, err, defaultErrorMessage)
+		require.ErrorContains(t, err, cloudtrace.InvalidPrivateKeyMessage)
 		require.NotContains(t, err.Error(), "NOT_A_PEM_KEY")
 	})
+}
+
+// impersonationFailedMessage is the sanitized message for an IAM Credentials
+// generateAccessToken failure with the given HTTP status (401, 403 or 404).
+func impersonationFailedMessage(code string) string {
+	return healthAuthErrorMessage + ": service account impersonation failed (HTTP " + code + "); " +
+		"check that the IAM Service Account Credentials API is enabled, the target service account exists, " +
+		"and the credentials have the Service Account Token Creator role (roles/iam.serviceAccountTokenCreator) on it"
+}
+
+// baseTransport returns the *http.Transport underneath an SDK credential client.
+func baseTransport(t *testing.T, c *http.Client) *http.Transport {
+	t.Helper()
+	it, ok := c.Transport.(*idleClosingTransport)
+	require.True(t, ok, "credential client transport should expose its base *http.Transport")
+	require.NotNil(t, it.base)
+	return it.base
+}
+
+func TestCredentialHTTPClients_SkipContextualMiddleware(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// The SDK's HAR capture (X-Grafana-HAR-Capture) attaches a contextual
+	// middleware like this one that records request and response bodies.
+	var captured atomic.Int32
+	ctx := httpclient.WithContextualMiddleware(context.Background(), httpclient.NamedMiddlewareFunc("capture", func(_ httpclient.Options, next http.RoundTripper) http.RoundTripper {
+		return httpclient.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			captured.Add(1)
+			return next.RoundTrip(r)
+		})
+	}))
+	get := func(c *http.Client) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		resp, err := c.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+	}
+
+	// Control: a default SDK client runs contextual middlewares.
+	defaultClient, err := httpclient.New()
+	require.NoError(t, err)
+	get(defaultClient)
+	require.Equal(t, int32(1), captured.Load())
+
+	authClient, err := buildAuthHTTPClient(context.Background(), backend.DataSourceInstanceSettings{})
+	require.NoError(t, err)
+	metaClient, err := buildMetadataHTTPClient(context.Background(), backend.DataSourceInstanceSettings{})
+	require.NoError(t, err)
+	get(authClient)
+	get(metaClient)
+	require.Equal(t, int32(1), captured.Load(), "credential clients must not run contextual middlewares such as HAR capture")
+}
+
+func TestDispose_ClosesIdleCredentialConnections(t *testing.T) {
+	var closed atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateClosed {
+			closed.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	authClient, err := buildAuthHTTPClient(context.Background(), backend.DataSourceInstanceSettings{})
+	require.NoError(t, err)
+	metaClient, err := buildMetadataHTTPClient(context.Background(), backend.DataSourceInstanceSettings{})
+	require.NoError(t, err)
+	for _, c := range []*http.Client{authClient, metaClient} {
+		resp, err := c.Get(srv.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+	}
+
+	ds := &CloudTraceDatasource{authHTTPClient: authClient, metadataHTTPClient: metaClient}
+	ds.Dispose()
+	require.Eventually(t, func() bool { return closed.Load() == 2 }, 5*time.Second, 10*time.Millisecond,
+		"Dispose should close the idle connections of both credential clients")
+}
+
+func TestCheckHealth_TestConnectionErrorLogsGRPCCode(t *testing.T) {
+	rec := installCaptureLogger(t)
+	client := mocks.NewAPI(t)
+	client.On("TestConnection", mock.Anything, "p").Return(fmt.Errorf("list traces: %w",
+		status.Error(codes.Unauthenticated, `transport: per-RPC creds failed due to error: impersonate: status code 403: {"error":"RAW_IAM_BODY"}`)))
+	ds := CloudTraceDatasource{client: client}
+
+	res, err := ds.CheckHealth(context.Background(), newHealthRequest(`{"authenticationType":"accessToken","defaultProject":"p"}`))
+
+	require.NoError(t, err)
+	require.Equal(t, impersonationFailedMessage("403"), res.Message)
+	logged := rec.joined()
+	require.Contains(t, logged, "failed to run test query")
+	require.Contains(t, logged, "service account impersonation failed (HTTP 403)")
+	require.Contains(t, logged, "code Unauthenticated")
+	require.NotContains(t, logged, "RAW_IAM_BODY")
+	require.NotContains(t, res.Message, "RAW_IAM_BODY")
 }

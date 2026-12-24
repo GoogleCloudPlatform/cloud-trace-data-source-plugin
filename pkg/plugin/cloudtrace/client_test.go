@@ -19,11 +19,13 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -450,6 +452,7 @@ func TestNewMetadataCredentials_UsesProvidedHTTPClient(t *testing.T) {
 	var universeResp atomic.Value
 	universeResp.Store("s3nsapis.fr\n")
 	var tokenHits atomic.Int32
+	var universeHits atomic.Int32
 	var seenMarkerHeader atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -465,6 +468,7 @@ func TestNewMetadataCredentials_UsesProvidedHTTPClient(t *testing.T) {
 		case "/computeMetadata/v1/project/project-id":
 			_, _ = w.Write([]byte("gce-proj\n"))
 		case "/computeMetadata/v1/universe/universe-domain":
+			universeHits.Add(1)
 			val := universeResp.Load().(string)
 			if val == "" {
 				w.WriteHeader(http.StatusNotFound)
@@ -490,6 +494,10 @@ func TestNewMetadataCredentials_UsesProvidedHTTPClient(t *testing.T) {
 	tok1, err := creds.Token(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "meta-tok", tok1.Value)
+	// Same marker as cloud.google.com/go/auth's own GCE tokens, so the gRPC and
+	// HTTP transports skip their per-request universe-domain lookup.
+	require.Equal(t, "compute-metadata", tok1.MetadataString("auth.google.tokenSource"))
+	require.Equal(t, "default", tok1.MetadataString("auth.google.serviceAccount"))
 	tok2, err := creds.Token(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "meta-tok", tok2.Value)
@@ -502,6 +510,10 @@ func TestNewMetadataCredentials_UsesProvidedHTTPClient(t *testing.T) {
 	ud, err := creds.UniverseDomain(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "s3nsapis.fr", ud)
+	ud, err = creds.UniverseDomain(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "s3nsapis.fr", ud)
+	require.Equal(t, int32(1), universeHits.Load(), "universe domain should be cached")
 
 	universeResp.Store("")
 	credsDefault := newMetadataCredentials(metadata.NewClient(sdkClient), nil)
@@ -534,4 +546,149 @@ func TestListTraces_LogsSanitizedError(t *testing.T) {
 	require.Contains(t, logged, AuthErrorMessage)
 	require.NotContains(t, logged, "SUPER_SECRET_OAUTH_BODY")
 	require.NotContains(t, logged, "impersonate:")
+}
+
+func TestMetadataUniverseDomainProvider_RetriesAfterError(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if fail.Load() {
+			w.WriteHeader(http.StatusForbidden) // not retried by the metadata client
+			return
+		}
+		_, _ = w.Write([]byte("googleapis.com"))
+	}))
+	defer srv.Close()
+	t.Setenv("GCE_METADATA_HOST", srv.Listener.Addr().String())
+
+	p := &metadataUniverseDomainProvider{client: metadata.NewClient(srv.Client())}
+	_, err := p.GetProperty(context.Background())
+	require.Error(t, err)
+
+	fail.Store(false)
+	for i := 0; i < 2; i++ {
+		ud, err := p.GetProperty(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, "googleapis.com", ud)
+	}
+	require.Equal(t, int32(2), hits.Load(), "a failed lookup is retried, a successful one is cached")
+}
+
+func TestUsesCertificateCredentialSource(t *testing.T) {
+	tests := []struct {
+		name string
+		json string
+		want bool
+	}{
+		{name: "service account", json: `{"type":"service_account"}`},
+		{name: "file-sourced external account", json: `{"type":"external_account","credential_source":{"file":"/tmp/token"}}`},
+		{name: "certificate external account", json: `{"type":"external_account","credential_source":{"certificate":{"use_default_certificate_config":true}}}`, want: true},
+		{name: "null certificate", json: `{"type":"external_account","credential_source":{"certificate":null}}`},
+		{name: "certificate on another type", json: `{"type":"authorized_user","credential_source":{"certificate":{}}}`},
+		{name: "malformed", json: `{`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, usesCertificateCredentialSource([]byte(tt.json)))
+		})
+	}
+}
+
+// writeTestWorkloadCertConfig writes a self-signed workload certificate, its
+// key, and a certificate_config.json pointing at them, and returns the config path.
+func writeTestWorkloadCertConfig(t *testing.T, dir string) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "workload"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	certPath := filepath.Join(dir, "workload.crt")
+	keyPath := filepath.Join(dir, "workload.key")
+	require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0o600))
+	cfg, err := json.Marshal(map[string]any{
+		"cert_configs": map[string]any{"workload": map[string]string{"cert_path": certPath, "key_path": keyPath}},
+	})
+	require.NoError(t, err)
+	cfgPath := filepath.Join(dir, "certificate_config.json")
+	require.NoError(t, os.WriteFile(cfgPath, cfg, 0o600))
+	return cfgPath
+}
+
+func TestBuildAuthCreds_ExternalAccountClientSelection(t *testing.T) {
+	var stsHits atomic.Int32
+	sts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		stsHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"sts-tok","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer sts.Close()
+
+	writeADC := func(t *testing.T, dir string, credentialSource map[string]any, subjectTokenType string) {
+		t.Helper()
+		adc, err := json.Marshal(map[string]any{
+			"type":               "external_account",
+			"audience":           "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x",
+			"subject_token_type": subjectTokenType,
+			"token_url":          sts.URL + "/v1/token",
+			"credential_source":  credentialSource,
+		})
+		require.NoError(t, err)
+		adcPath := filepath.Join(dir, "adc.json")
+		require.NoError(t, os.WriteFile(adcPath, adc, 0o600))
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+	}
+
+	t.Run("X.509 certificate source uses the auth library's mTLS client", func(t *testing.T) {
+		stsHits.Store(0)
+		dir := t.TempDir()
+		t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", writeTestWorkloadCertConfig(t, dir))
+		writeADC(t, dir, map[string]any{"certificate": map[string]any{"use_default_certificate_config": true}}, "urn:ietf:params:oauth:token-type:mtls")
+
+		var sdkCalls atomic.Int32
+		sdkClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			sdkCalls.Add(1)
+			return nil, errors.New("the SDK client carries no workload certificate")
+		})}
+
+		creds, err := buildAuthCreds(nil, "", sdkClient, sdkClient, []string{cloudPlatformScope}, true)
+		require.NoError(t, err)
+		tok, err := creds.Token(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, "sts-tok", tok.Value)
+		require.Equal(t, int32(1), stsHits.Load())
+		require.Zero(t, sdkCalls.Load())
+	})
+
+	t.Run("other external account sources keep the SDK client", func(t *testing.T) {
+		stsHits.Store(0)
+		dir := t.TempDir()
+		tokenFile := filepath.Join(dir, "subject-token")
+		require.NoError(t, os.WriteFile(tokenFile, []byte("subject-token"), 0o600))
+		writeADC(t, dir, map[string]any{"file": tokenFile}, "urn:ietf:params:oauth:token-type:jwt")
+
+		var sdkCalls atomic.Int32
+		sdkClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			sdkCalls.Add(1)
+			return http.DefaultTransport.RoundTrip(r)
+		})}
+
+		creds, err := buildAuthCreds(nil, "", sdkClient, sdkClient, []string{cloudPlatformScope}, true)
+		require.NoError(t, err)
+		tok, err := creds.Token(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, "sts-tok", tok.Value)
+		require.Equal(t, int32(1), stsHits.Load())
+		require.Equal(t, int32(1), sdkCalls.Load())
+	})
 }
