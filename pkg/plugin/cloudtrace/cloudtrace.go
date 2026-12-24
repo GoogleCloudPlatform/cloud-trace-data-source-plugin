@@ -241,7 +241,7 @@ func getFilterKeyValue(qTFilter string) (key string, value string, err error) {
 	// Filter part must be in form [key]:[value] from user
 	qTFilterParts := strings.SplitN(qTFilter, ":", 2)
 	if len(qTFilterParts) != 2 {
-		return "", "", fmt.Errorf("bad filter [%s]. Must be in form [key]:[value]", qTFilter)
+		return "", "", newValidationError("bad filter [%s]. Must be in form [key]:[value]", qTFilter)
 	}
 
 	key = qTFilterParts[0]
@@ -252,7 +252,7 @@ func getFilterKeyValue(qTFilter string) (key string, value string, err error) {
 		qTFilterParts := strings.SplitN(value, ":", 2)
 
 		if len(qTFilterParts) != 2 {
-			return "", "", fmt.Errorf("bad filter [%s]. Must be in form LABEL:[key]:[value]", qTFilter)
+			return "", "", newValidationError("bad filter [%s]. Must be in form LABEL:[key]:[value]", qTFilter)
 		}
 
 		// Cloud Trace API should not have "LABEL:" in filter

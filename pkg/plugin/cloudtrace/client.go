@@ -16,13 +16,20 @@ package cloudtrace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/compute/metadata"
 	resourcemanager "cloud.google.com/go/resourcemanager/apiv3"
 	resourcemanagerpb "cloud.google.com/go/resourcemanager/apiv3/resourcemanagerpb"
 	trace "cloud.google.com/go/trace/apiv1"
@@ -32,6 +39,7 @@ import (
 	"google.golang.org/api/impersonate"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
+	htransport "google.golang.org/api/transport/http"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	cloudtracepb "cloud.google.com/go/trace/apiv1/tracepb"
@@ -39,6 +47,7 @@ import (
 
 const (
 	testConnectionTimeWindow = time.Hour * 24 * 30 // 30 days
+	cloudPlatformScope       = "https://www.googleapis.com/auth/cloud-platform"
 	// DefaultUniverseDomain is the default Google Cloud universe domain.
 	DefaultUniverseDomain = "googleapis.com"
 )
@@ -80,7 +89,7 @@ func ResolveUniverseDomain(configured string) (string, error) {
 		return "", nil
 	}
 	if !slices.Contains(allowedUniverseDomains, configured) {
-		return "", fmt.Errorf("universeDomain is restricted to: %s", strings.Join(allowedUniverseDomains, ", "))
+		return "", newValidationError("universeDomain is restricted to: %s", strings.Join(allowedUniverseDomains, ", "))
 	}
 	return configured, nil
 }
@@ -121,22 +130,196 @@ func universeDomainOpts(universeDomain string) []option.ClientOption {
 	return []option.ClientOption{option.WithUniverseDomain(universeDomain)}
 }
 
-// NewClient creates a new Client using jsonCreds for authentication
-func NewClient(ctx context.Context, jsonCreds []byte, universeDomain string) (*Client, error) {
-	resolvedUD, err := ResolveUniverseDomain(universeDomain)
-	if err != nil {
-		return nil, err
-	}
-	opts := append([]option.ClientOption{
-		option.WithCredentialsJSON(jsonCreds),
-		option.WithUserAgent("googlecloud-trace-datasource"),
-	}, universeDomainOpts(resolvedUD)...)
+type metadataTokenProvider struct {
+	client *metadata.Client
+	scopes []string
+}
 
-	client, err := trace.NewClient(ctx, opts...)
+// computeTokenMetadata is the token metadata cloud.google.com/go/auth sets on
+// its own GCE metadata server tokens. The auth gRPC and HTTP transports skip
+// their per-request universe-domain check for tokens marked this way, so
+// without it every RPC would query the metadata server's universe domain.
+var computeTokenMetadata = map[string]interface{}{
+	"auth.google.tokenSource":    "compute-metadata",
+	"auth.google.serviceAccount": "default",
+}
+
+// metadataUniverseDomainTimeout matches the timeout cloud.google.com/go/auth
+// applies to universe domain lookups on the metadata server.
+const metadataUniverseDomainTimeout = time.Second
+
+func (p *metadataTokenProvider) Token(ctx context.Context) (*auth.Token, error) {
+	suffix := "instance/service-accounts/default/token"
+	if len(p.scopes) > 0 {
+		v := url.Values{}
+		v.Set("scopes", strings.Join(p.scopes, ","))
+		suffix += "?" + v.Encode()
+	}
+	tokenJSON, err := p.client.GetWithContext(ctx, suffix)
+	if err != nil {
+		return nil, fmt.Errorf("metadata: cannot fetch token: %w", err)
+	}
+	var res struct {
+		AccessToken  string `json:"access_token"`
+		ExpiresInSec int    `json:"expires_in"`
+		TokenType    string `json:"token_type"`
+	}
+	if err := json.Unmarshal([]byte(tokenJSON), &res); err != nil {
+		return nil, fmt.Errorf("metadata: invalid token response: %w", err)
+	}
+	if res.AccessToken == "" || res.ExpiresInSec <= 0 {
+		return nil, errors.New("metadata: incomplete token response")
+	}
+	return &auth.Token{
+		Value:    res.AccessToken,
+		Type:     res.TokenType,
+		Expiry:   time.Now().Add(time.Duration(res.ExpiresInSec) * time.Second),
+		Metadata: computeTokenMetadata,
+	}, nil
+}
+
+// metadataUniverseDomainProvider reads the universe domain from the metadata
+// server once and caches it (failed lookups are retried on the next call),
+// like cloud.google.com/go/auth's own GCE universe domain provider.
+type metadataUniverseDomainProvider struct {
+	client *metadata.Client
+	mu     sync.Mutex
+	value  string
+}
+
+func (p *metadataUniverseDomainProvider) GetProperty(ctx context.Context) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.value != "" {
+		return p.value, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, metadataUniverseDomainTimeout)
+	defer cancel()
+	ud, err := p.client.GetWithContext(ctx, "universe/universe-domain")
+	if err != nil {
+		var notDefined metadata.NotDefinedError
+		if !errors.As(err, &notDefined) {
+			return "", err
+		}
+		ud = ""
+	}
+	ud = strings.TrimSpace(ud)
+	if ud == "" {
+		ud = DefaultUniverseDomain
+	}
+	p.value = ud
+	return ud, nil
+}
+
+func newMetadataCredentials(mc *metadata.Client, scopes []string) *auth.Credentials {
+	tp := auth.NewCachedTokenProvider(&metadataTokenProvider{
+		client: mc,
+		scopes: slices.Clone(scopes),
+	}, nil)
+	return auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: tp,
+		ProjectIDProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
+			return mc.ProjectIDWithContext(ctx)
+		}),
+		UniverseDomainProvider: &metadataUniverseDomainProvider{client: mc},
+	})
+}
+
+// usesCertificateCredentialSource reports whether credsJSON is an
+// external_account (workload identity federation) configuration whose subject
+// token is an X.509 workload certificate.
+func usesCertificateCredentialSource(credsJSON []byte) bool {
+	var f struct {
+		Type             string `json:"type"`
+		CredentialSource *struct {
+			Certificate json.RawMessage `json:"certificate"`
+		} `json:"credential_source"`
+	}
+	if err := json.Unmarshal(credsJSON, &f); err != nil {
+		return false
+	}
+	if f.Type != string(credentials.ExternalAccount) || f.CredentialSource == nil {
+		return false
+	}
+	cert := strings.TrimSpace(string(f.CredentialSource.Certificate))
+	return cert != "" && cert != "null"
+}
+
+func buildAuthCreds(jsonCreds []byte, universeDomain string, authHTTPClient, metadataHTTPClient *http.Client, scopes []string, useSelfSignedJWT bool) (*auth.Credentials, error) {
+	detectOpts := &credentials.DetectOptions{
+		Scopes:           scopes,
+		Client:           authHTTPClient,
+		UniverseDomain:   universeDomain,
+		UseSelfSignedJWT: useSelfSignedJWT,
+	}
+	if jsonCreds != nil {
+		return credentials.NewCredentialsFromJSON(credentials.ServiceAccount, jsonCreds, detectOpts)
+	}
+	creds, err := credentials.DetectDefault(detectOpts)
 	if err != nil {
 		return nil, err
 	}
-	rClient, err := resourcemanager.NewProjectsClient(ctx, opts...)
+	// credentials.DetectDefault hardcodes UseDefaultClient: true on its GCE
+	// metadata client (ignoring detectOpts.Client). When ADC resolves to the
+	// compute metadata server (JSON is nil), replace it with a metadata.Client
+	// backed by Grafana's SDK metadataHTTPClient so token fetches, project ID
+	// lookups, and universe domain reads also use the SDK client.
+	if creds.JSON() == nil {
+		if metadataHTTPClient == nil {
+			return nil, errors.New("metadata http client is required")
+		}
+		return newMetadataCredentials(metadata.NewClient(metadataHTTPClient), scopes), nil
+	}
+	// X.509 workload identity federation exchanges the workload certificate
+	// with STS over mTLS. When DetectOptions.Client is set, the auth library
+	// uses that client as is (without the certificate) for configurations that
+	// use use_default_certificate_config, so the exchange fails. Only the auth
+	// library can build the client with the certificate it resolves from the
+	// certificate configuration, so rebuild these credentials without Client.
+	if usesCertificateCredentialSource(creds.JSON()) {
+		certOpts := *detectOpts
+		certOpts.Client = nil
+		return credentials.NewCredentialsFromJSON(credentials.ExternalAccount, creds.JSON(), &certOpts)
+	}
+	return creds, nil
+}
+
+// DefaultProject resolves the default GCP project from Application Default
+// Credentials or the GCE metadata server using Grafana's SDK HTTP clients and
+// verifies that a credential token can be obtained.
+func DefaultProject(ctx context.Context, authHTTPClient, metadataHTTPClient *http.Client) (string, error) {
+	if authHTTPClient == nil {
+		return "", errors.New("auth http client is required")
+	}
+	if metadataHTTPClient == nil {
+		return "", errors.New("metadata http client is required")
+	}
+	creds, err := buildAuthCreds(nil, "", authHTTPClient, metadataHTTPClient, trace.DefaultAuthScopes(), true)
+	if err != nil {
+		return "", err
+	}
+	tok, err := creds.Token(ctx)
+	if err != nil {
+		return "", err
+	}
+	if tok == nil || tok.Value == "" {
+		return "", errors.New("credentials: failed to validate GCP credentials")
+	}
+	return creds.ProjectID(ctx)
+}
+
+func newClientPair(ctx context.Context, universeDomain string, traceAuthOpt, rmAuthOpt option.ClientOption) (*Client, error) {
+	baseOpts := append([]option.ClientOption{
+		option.WithUserAgent("googlecloud-trace-datasource"),
+	}, universeDomainOpts(universeDomain)...)
+
+	tOpts := append([]option.ClientOption{traceAuthOpt}, baseOpts...)
+	client, err := trace.NewClient(ctx, tOpts...)
+	if err != nil {
+		return nil, err
+	}
+	rOpts := append([]option.ClientOption{rmAuthOpt}, baseOpts...)
+	rClient, err := resourcemanager.NewProjectsClient(ctx, rOpts...)
 	if err != nil {
 		_ = client.Close()
 		return nil, err
@@ -148,77 +331,113 @@ func NewClient(ctx context.Context, jsonCreds []byte, universeDomain string) (*C
 	}, nil
 }
 
-// NewClientWithGCE creates a new Client using GCE metadata for authentication
-func NewClientWithGCE(ctx context.Context, universeDomain string) (*Client, error) {
+// NewClient creates a new Client using jsonCreds for authentication and routes
+// outbound credential HTTP requests through httpClient.
+func NewClient(ctx context.Context, jsonCreds []byte, universeDomain string, httpClient *http.Client) (*Client, error) {
 	resolvedUD, err := ResolveUniverseDomain(universeDomain)
 	if err != nil {
 		return nil, err
 	}
-	opts := append([]option.ClientOption{
-		option.WithUserAgent("googlecloud-trace-datasource"),
-	}, universeDomainOpts(resolvedUD)...)
-
-	client, err := trace.NewClient(ctx, opts...)
+	if httpClient == nil {
+		return nil, errors.New("http client is required")
+	}
+	tCreds, err := buildAuthCreds(jsonCreds, resolvedUD, httpClient, nil, trace.DefaultAuthScopes(), true)
 	if err != nil {
 		return nil, err
 	}
-	rClient, err := resourcemanager.NewProjectsClient(ctx, opts...)
+	rCreds, err := buildAuthCreds(jsonCreds, resolvedUD, httpClient, nil, resourcemanager.DefaultAuthScopes(), true)
 	if err != nil {
-		_ = client.Close()
 		return nil, err
 	}
-
-	return &Client{
-		tClient: client,
-		rClient: rClient,
-	}, nil
+	return newClientPair(ctx, resolvedUD, option.WithAuthCredentials(tCreds), option.WithAuthCredentials(rCreds))
 }
 
-// NewClientWithImpersonation creates a new Client using service account impersonation
-func NewClientWithImpersonation(ctx context.Context, jsonCreds []byte, impersonateSA string, universeDomain string) (*Client, error) {
+// NewClientWithGCE creates a new Client using ADC or GCE metadata for
+// authentication, routing outbound HTTP through authHTTPClient and
+// metadataHTTPClient.
+func NewClientWithGCE(ctx context.Context, universeDomain string, authHTTPClient, metadataHTTPClient *http.Client) (*Client, error) {
 	resolvedUD, err := ResolveUniverseDomain(universeDomain)
 	if err != nil {
 		return nil, err
 	}
-	var ts oauth2.TokenSource
-
-	impersonateOpts := append([]option.ClientOption{}, universeDomainOpts(resolvedUD)...)
-
-	if jsonCreds == nil {
-		ts, err = impersonate.CredentialsTokenSource(ctx, impersonate.CredentialsConfig{
-			TargetPrincipal: impersonateSA,
-			Scopes:          []string{"https://www.googleapis.com/auth/cloud-platform"},
-		}, impersonateOpts...)
-	} else {
-		impersonateOpts = append(impersonateOpts, option.WithCredentialsJSON(jsonCreds))
-		ts, err = impersonate.CredentialsTokenSource(ctx, impersonate.CredentialsConfig{
-			TargetPrincipal: impersonateSA,
-			Scopes:          []string{"https://www.googleapis.com/auth/cloud-platform"},
-		}, impersonateOpts...)
+	if authHTTPClient == nil {
+		return nil, errors.New("auth http client is required")
 	}
+	if metadataHTTPClient == nil {
+		return nil, errors.New("metadata http client is required")
+	}
+	tCreds, err := buildAuthCreds(nil, resolvedUD, authHTTPClient, metadataHTTPClient, trace.DefaultAuthScopes(), true)
 	if err != nil {
 		return nil, err
 	}
+	rCreds, err := buildAuthCreds(nil, resolvedUD, authHTTPClient, metadataHTTPClient, resourcemanager.DefaultAuthScopes(), true)
+	if err != nil {
+		return nil, err
+	}
+	return newClientPair(ctx, resolvedUD, option.WithAuthCredentials(tCreds), option.WithAuthCredentials(rCreds))
+}
 
-	opts := append([]option.ClientOption{
-		option.WithTokenSource(ts),
-		option.WithUserAgent("googlecloud-trace-datasource"),
+// NewImpersonationTokenSource builds an OAuth2 token source for service account
+// impersonation, routing token and IAMCredentials HTTP calls through
+// authHTTPClient (and metadata calls through metadataHTTPClient when jsonCreds
+// is nil).
+func NewImpersonationTokenSource(ctx context.Context, jsonCreds []byte, impersonateSA string, universeDomain string, authHTTPClient, metadataHTTPClient *http.Client) (oauth2.TokenSource, error) {
+	resolvedUD, err := ResolveUniverseDomain(universeDomain)
+	if err != nil {
+		return nil, err
+	}
+	if impersonateSA == "" {
+		return nil, newValidationError("impersonate: a target service account must be provided")
+	}
+	if authHTTPClient == nil {
+		return nil, errors.New("auth http client is required")
+	}
+	if authHTTPClient.Transport == nil {
+		return nil, errors.New("auth http client transport is required")
+	}
+	if jsonCreds == nil && metadataHTTPClient == nil {
+		return nil, errors.New("metadata http client is required")
+	}
+
+	baseCreds, err := buildAuthCreds(jsonCreds, resolvedUD, authHTTPClient, metadataHTTPClient, []string{cloudPlatformScope}, false)
+	if err != nil {
+		return nil, err
+	}
+	baseAuthOpts := append([]option.ClientOption{
+		option.WithAuthCredentials(baseCreds),
+		option.WithScopes(cloudPlatformScope),
+	}, universeDomainOpts(resolvedUD)...)
+	authTransport, err := htransport.NewTransport(ctx, authHTTPClient.Transport, baseAuthOpts...)
+	if err != nil {
+		return nil, err
+	}
+	// Preserve Grafana's SDK HTTP client settings (timeout, redirect policy,
+	// underlying transport/TLS) while layering base credential authentication.
+	impHTTPClient := *authHTTPClient
+	impHTTPClient.Transport = authTransport
+
+	impersonateOpts := append([]option.ClientOption{
+		option.WithHTTPClient(&impHTTPClient),
 	}, universeDomainOpts(resolvedUD)...)
 
-	client, err := trace.NewClient(ctx, opts...)
-	if err != nil {
-		return nil, err
-	}
-	rClient, err := resourcemanager.NewProjectsClient(ctx, opts...)
-	if err != nil {
-		_ = client.Close()
-		return nil, err
-	}
+	return impersonate.CredentialsTokenSource(ctx, impersonate.CredentialsConfig{
+		TargetPrincipal: impersonateSA,
+		Scopes:          []string{cloudPlatformScope},
+	}, impersonateOpts...)
+}
 
-	return &Client{
-		tClient: client,
-		rClient: rClient,
-	}, nil
+// NewClientWithImpersonation creates a new Client using service account impersonation.
+func NewClientWithImpersonation(ctx context.Context, jsonCreds []byte, impersonateSA string, universeDomain string, authHTTPClient, metadataHTTPClient *http.Client) (*Client, error) {
+	resolvedUD, err := ResolveUniverseDomain(universeDomain)
+	if err != nil {
+		return nil, err
+	}
+	ts, err := NewImpersonationTokenSource(ctx, jsonCreds, impersonateSA, resolvedUD, authHTTPClient, metadataHTTPClient)
+	if err != nil {
+		return nil, err
+	}
+	authOpt := option.WithTokenSource(ts)
+	return newClientPair(ctx, resolvedUD, authOpt, authOpt)
 }
 
 // NewClientWithAccessToken creates a new Client using an access token for authentication.
@@ -228,28 +447,8 @@ func NewClientWithAccessToken(ctx context.Context, accessToken string, universeD
 	if err != nil {
 		return nil, err
 	}
-	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: accessToken})
-
-	opts := append([]option.ClientOption{
-		option.WithTokenSource(ts),
-		option.WithUserAgent("googlecloud-trace-datasource"),
-	}, universeDomainOpts(resolvedUD)...)
-
-	client, err := trace.NewClient(ctx, opts...)
-	if err != nil {
-		return nil, err
-	}
-
-	rClient, err := resourcemanager.NewProjectsClient(ctx, opts...)
-	if err != nil {
-		_ = client.Close()
-		return nil, err
-	}
-
-	return &Client{
-		tClient: client,
-		rClient: rClient,
-	}, nil
+	authOpt := option.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: accessToken}))
+	return newClientPair(ctx, resolvedUD, authOpt, authOpt)
 }
 
 // NewClientWithPassThrough creates a new Client using OAuth browser credentials
@@ -260,32 +459,11 @@ func NewClientWithPassThrough(ctx context.Context, headers map[string]string, un
 	}
 	token, found := strings.CutPrefix(headers["Authorization"], "Bearer ")
 	if !found || token == "" {
-		return nil, errors.New("missing or invalid Authorization header")
+		return nil, newValidationError("missing or invalid Authorization header")
 	}
 
-	opts := append([]option.ClientOption{
-		option.WithTokenSource(
-			oauth2.StaticTokenSource(&oauth2.Token{
-				AccessToken: token,
-			}),
-		),
-		option.WithUserAgent("googlecloud-trace-datasource"),
-	}, universeDomainOpts(resolvedUD)...)
-
-	client, err := trace.NewClient(ctx, opts...)
-	if err != nil {
-		return nil, err
-	}
-	rClient, err := resourcemanager.NewProjectsClient(ctx, opts...)
-	if err != nil {
-		_ = client.Close()
-		return nil, err
-	}
-
-	return &Client{
-		tClient: client,
-		rClient: rClient,
-	}, nil
+	authOpt := option.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token}))
+	return newClientPair(ctx, resolvedUD, authOpt, authOpt)
 }
 
 // Close closes the underlying connection to the GCP API
@@ -422,7 +600,7 @@ func (c *Client) ListTraces(ctx context.Context, q *TracesQuery) ([]*cloudtracep
 			break
 		}
 		if err != nil {
-			log.DefaultLogger.Error("error getting page", "error", err)
+			LogSanitizedError("error getting page", err, "failed to list traces")
 			return nil, err
 		}
 
