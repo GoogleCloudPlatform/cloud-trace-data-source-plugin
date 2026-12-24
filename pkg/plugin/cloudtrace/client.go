@@ -541,15 +541,12 @@ func (c *Client) TestConnection(ctx context.Context, projectID string) error {
 	})
 
 	if listCtx.Err() != nil {
-		return errors.New("timeout")
+		return fmt.Errorf("list traces: %w", listCtx.Err())
 	}
 
 	entry, err := it.Next()
 	if err == iterator.Done {
 		return ErrNoTraces
-	}
-	if err == context.DeadlineExceeded {
-		return errors.New("list traces: timeout")
 	}
 	if err != nil {
 		return fmt.Errorf("list traces: %w", err)

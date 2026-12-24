@@ -1,4 +1,10 @@
 # Changelog
+## 1.5.4 (2026-12-24)
+* **Bug Fixes:**
+  * Report trace searches and health checks that time out as timeouts. Since 1.5.3, a trace search that timed out showed "request failed; check the configured credentials and data source settings".
+  * Show invalid query errors as Cloud Trace returns them, even when the query contains text that looks like a credential error.
+  * Log the cause of credential file errors on the Grafana server, without the configured path. Since 1.5.3 the cause was not reported anywhere.
+
 ## 1.5.3 (2026-12-24)
 * **Security:**
   * Route outbound credential, service account impersonation, and GCE metadata HTTP requests through scoped Grafana plugin SDK `backend/httpclient` clients instead of the Google library defaults (honoring data source HTTP timeouts and `pluginsForceTls13` while excluding `BasicAuth`, custom headers, `tlsSkipVerify`, and per-request contextual middlewares such as HAR capture so token traffic is never recorded; closing idle connections on disposal; and bypassing `HTTP_PROXY` with short timeouts for link-local metadata requests).

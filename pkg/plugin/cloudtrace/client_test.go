@@ -692,3 +692,55 @@ func TestBuildAuthCreds_ExternalAccountClientSelection(t *testing.T) {
 		require.Equal(t, int32(1), sdkCalls.Load())
 	})
 }
+
+func TestSlowRequestsAreTimeouts(t *testing.T) {
+	client := newTestTraceClient(t, &fakeTraceServer{
+		listTracesFn: func(ctx context.Context, _ *tracepb.ListTracesRequest) (*tracepb.ListTracesResponse, error) {
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		},
+	})
+	for name, call := range map[string]func(context.Context) error{
+		"ListTraces": func(ctx context.Context) error {
+			_, err := client.ListTraces(ctx, &TracesQuery{ProjectID: "test-project", Limit: 10})
+			return err
+		},
+		"TestConnection": func(ctx context.Context) error { return client.TestConnection(ctx, "test-project") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			err := call(ctx)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Empty(t, GRPCCode(err), "the client library reports a slow request without a gRPC status")
+			require.Equal(t, TimeoutErrorMessage, SanitizeError(err, "fallback"))
+		})
+	}
+}
+
+func TestBuildAuthCreds_GCEUsesMetadataHTTPClient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Metadata-Flavor", "Google")
+		_, _ = w.Write([]byte(`{"access_token":"meta-tok","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer srv.Close()
+	// No credentials file, so DetectDefault resolves to the fake metadata server.
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GCE_METADATA_HOST", srv.Listener.Addr().String())
+
+	authClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("GCE token requests must not use the auth client")
+	})}
+	var metaCalls atomic.Int32
+	metaClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		metaCalls.Add(1)
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	creds, err := buildAuthCreds(nil, "", authClient, metaClient, []string{cloudPlatformScope}, true)
+	require.NoError(t, err)
+	tok, err := creds.Token(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "meta-tok", tok.Value)
+	require.Equal(t, int32(1), metaCalls.Load(), "GCE token requests must use the SDK metadata client")
+}

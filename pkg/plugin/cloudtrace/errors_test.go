@@ -15,6 +15,7 @@
 package cloudtrace
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -102,6 +103,21 @@ func TestSanitizeError_CredentialErrors(t *testing.T) {
 			name: "non-credential gRPC error",
 			err:  status.Error(codes.PermissionDenied, "caller lacks cloudtrace.traces.list"),
 			want: "rpc error: code = PermissionDenied desc = caller lacks cloudtrace.traces.list",
+		},
+		{
+			name: "deadline exceeded",
+			err:  context.DeadlineExceeded,
+			want: TimeoutErrorMessage,
+		},
+		{
+			name: "canceled",
+			err:  fmt.Errorf("list traces: %w", context.Canceled),
+			want: CanceledErrorMessage,
+		},
+		{
+			name: "API error quoting the user's query is not a credential error",
+			err:  status.Error(codes.InvalidArgument, `Invalid filter: "oauth2: cannot fetch token"`),
+			want: `rpc error: code = InvalidArgument desc = Invalid filter: "oauth2: cannot fetch token"`,
 		},
 		{
 			name: "non-credential plain error",

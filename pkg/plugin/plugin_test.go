@@ -27,6 +27,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1556,4 +1558,64 @@ func TestCheckHealth_TestConnectionErrorLogsGRPCCode(t *testing.T) {
 	require.Contains(t, logged, "code Unauthenticated")
 	require.NotContains(t, logged, "RAW_IAM_BODY")
 	require.NotContains(t, res.Message, "RAW_IAM_BODY")
+}
+
+func TestTimeoutsAreNotReportedAsCredentialsProblems(t *testing.T) {
+	client := mocks.NewAPI(t)
+	client.On("ListTraces", mock.Anything, mock.Anything).Return(nil, context.DeadlineExceeded)
+	client.On("TestConnection", mock.Anything, "p").Return(fmt.Errorf("list traces: %w", context.DeadlineExceeded))
+	ds := &CloudTraceDatasource{client: client}
+
+	resp, err := ds.QueryData(context.Background(), &backend.QueryDataRequest{
+		Queries: []backend.DataQuery{{RefID: "A", JSON: []byte(`{"projectId":"p","queryText":""}`)}},
+	})
+	require.NoError(t, err)
+	require.EqualError(t, resp.Responses["A"].Error, "filter query: the request timed out; try a shorter time range or a more specific filter")
+
+	res, err := ds.CheckHealth(context.Background(), newHealthRequest(`{"authenticationType":"accessToken","defaultProject":"p"}`))
+	require.NoError(t, err)
+	require.Equal(t, "failed to run test query: the request timed out", res.Message)
+}
+
+func TestNewCloudTraceDatasource_SetupErrorCauses(t *testing.T) {
+	keyPEM := testPrivateKeyPEM(t)
+	pastedKey, err := json.Marshal(map[string]string{"type": "service_account", "private_key": keyPEM})
+	require.NoError(t, err)
+	notJSON := filepath.Join(t.TempDir(), "adc.json")
+	require.NoError(t, os.WriteFile(notJSON, []byte("not json"), 0o600))
+
+	for _, tt := range []struct {
+		name    string
+		adc     string
+		wantLog string
+	}{
+		{name: "missing credentials file", adc: "/nonexistent/adc.json", wantLog: "step create client error cannot read the configured file: no such file or directory"},
+		{name: "key JSON pasted into GOOGLE_APPLICATION_CREDENTIALS", adc: string(pastedKey), wantLog: "step create client error cannot read the configured file: "},
+		{name: "credentials file is not JSON", adc: notJSON, wantLog: "step create client error invalid character"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := installCaptureLogger(t)
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", tt.adc)
+			_, err := NewCloudTraceDatasource(context.Background(), backend.DataSourceInstanceSettings{
+				JSONData: json.RawMessage(`{"authenticationType":"gce"}`),
+			})
+			require.EqualError(t, err, "create client: "+clientInitErrorMessage)
+			require.Contains(t, rec.joined(), "ERROR failed to set up the data source [")
+			require.Contains(t, rec.joined(), tt.wantLog)
+			// Neither the path nor a key pasted in its place may be reported.
+			for _, secret := range []string{"PRIVATE KEY", keyPEM[60:100], "/nonexistent"} {
+				require.NotContains(t, err.Error()+rec.joined(), secret)
+			}
+		})
+	}
+
+	t.Run("invalid inline key keeps its own message and is not logged", func(t *testing.T) {
+		rec := installCaptureLogger(t)
+		_, err := NewCloudTraceDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@p.iam.gserviceaccount.com"}`),
+			DecryptedSecureJSONData: map[string]string{"privateKey": "-----BEGIN PRIVATE KEY-----\nbm90LWEta2V5\n-----END PRIVATE KEY-----\n"},
+		})
+		require.EqualError(t, err, "create client: "+cloudtrace.InvalidPrivateKeyMessage)
+		require.NotContains(t, rec.joined(), "ERROR")
+	})
 }
